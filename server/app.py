@@ -1,4 +1,5 @@
 """Argus centre: FastAPI + SQLite. All queries filter tenant_id (default)."""
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from fastapi import Depends, FastAPI, Header, HTTPException
@@ -367,3 +368,11 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
             "uptime_sec": latest_point.uptime_sec if latest_point else None,
         },
     }
+
+
+if __name__ == "__main__":
+    # 反代端口：Tristan 2026-11-30 定 7000（fund 8000、vin-rouge 9000）。
+    import uvicorn
+
+    uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"),
+                port=int(os.environ.get("PORT", "7000")))
