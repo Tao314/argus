@@ -858,8 +858,20 @@ def install_ps1():
 
 # 静态前端放最后：只兜底 web/ 下的真实文件；未知 API 路径仍 404
 # （StaticFiles 对不存在的文件返回 404，不会回退到 index.html）。
+# JS/CSS 加 Cache-Control: no-cache：浏览器每次加载都向服务端确认，
+# 没变回 304、变了拿新的——手机端曾缓存旧 app.js（旧阈值 80/95），
+# 推 main 后条还是绿色、徽章已是黄色警告；no-cache 让下次刷新就生效，
+# 不用手动清缓存。
+class NoCacheStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        if path.endswith((".js", ".css")):
+            response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
 if _WEB_DIR.is_dir():
-    app.mount("/", StaticFiles(directory=_WEB_DIR, html=True), name="web")
+    app.mount("/", NoCacheStaticFiles(directory=_WEB_DIR, html=True), name="web")
 
 
 if __name__ == "__main__":
