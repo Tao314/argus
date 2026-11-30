@@ -85,6 +85,37 @@ def test_overview_offline_first_and_worst_disk():
     assert row["metric_scope"] == "container" and row["status"] == "Critical"
 
 
+def test_overview_row_has_ip_swap_and_disk_io():
+    # The overview table shows IP, Swap and disk I/O: they must come
+    # from GET /api/hosts itself (scalars + latest-batch points).
+    reg = _register("vps-table")
+    points = [{"ts": NOW, "cpu_pct": 21.3, "mem_pct": 39.2, "load1": 0.13,
+               "load5": 0.11, "load15": 0.09, "uptime_sec": 1000000,
+               "swap_pct": 12.0, "disk_read_mbps": 9.6, "disk_write_mbps": 6.4,
+               "disks": [{"mount": "/", "pct": 24.3, "used_gb": 19.4, "total_gb": 80.0}]}]
+    r = client.post(f"/api/hosts/{reg['agent_id']}/report",
+                    json={"batch_id": "b1", "agent_version": "0.1.1",
+                          "points": points, "processes": []},
+                    headers={"X-Agent-Token": reg["bootstrap_token"]})
+    assert r.status_code == 200, r.text
+    row = [h for h in client.get("/api/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    # TestClient's peer address is recorded as the report IP.
+    assert row["last_report_ip"]
+    assert row["swap_pct"] == 12.0
+    assert row["disk_read_mbps"] == 9.6 and row["disk_write_mbps"] == 6.4
+    assert row["points"][0]["swap_pct"] == 12.0
+    assert row["points"][0]["disk_read_mbps"] == 9.6
+    assert row["points"][0]["disk_write_mbps"] == 6.4
+    # Expand layer specs come from the same row: registration specs
+    # (cores / memory) + worst-mount disk total from the latest point.
+    # host_info was never reported here, so model / Swap total are None
+    # (the frontend omits those items instead of inventing values).
+    assert row["cpu_cores"] == 2 and row["mem_total_gb"] == 4.0
+    assert row["disk_total_gb"] == 80.0
+    assert row["cpu_model"] is None and row["swap_total_gb"] is None
+
+
 def test_version_and_health():
     assert client.get("/api/version").json() == {"version": "0.1.1"}
     assert client.get("/health").json() == {"ok": True}

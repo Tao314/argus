@@ -509,6 +509,12 @@ def _latest_batch_points(db: Session, tenant: str, host_id: int):
         "net_rx_mbps": p.net_rx_mbps, "net_tx_mbps": p.net_tx_mbps,
         "load1": p.load1, "load5": p.load5, "load15": p.load15,
         "uptime_sec": p.uptime_sec,
+        # Swap + disk I/O are stored per sample and shown in the
+        # overview's second row; the 1 s playback interpolates them
+        # like the other rates (see web/app.js interpPoint).
+        "swap_pct": p.swap_pct,
+        "disk_read_mbps": p.disk_read_mbps, "disk_write_mbps": p.disk_write_mbps,
+        "disk_total_gb": p.disk_total_gb,
     } for p in pts]
 
 
@@ -546,6 +552,9 @@ def list_hosts(db: Session = Depends(get_session),
         cpu = latest["cpu_pct"] if latest else None
         mem = latest["mem_pct"] if latest else None
         disk = latest["disk_pct"] if latest else None
+        swap = latest["swap_pct"] if latest else None
+        disk_read = latest["disk_read_mbps"] if latest else None
+        disk_write = latest["disk_write_mbps"] if latest else None
         status = compute_status(host.last_report_at, host.report_interval_sec,
                                 cpu, mem, disk, now=now)
         rows.append({
@@ -562,6 +571,19 @@ def list_hosts(db: Session = Depends(get_session),
             "uptime_sec": latest["uptime_sec"] if latest else None,
             "agent_version": host.agent_version,
             "upgrade_status": host.upgrade_status,
+            # Overview table columns: IP + Swap + disk I/O live in the
+            # row / second row; the Agent never reports a total process
+            # count or cumulative traffic, so those are not here.
+            "last_report_ip": host.last_report_ip or None,
+            "swap_pct": swap,
+            "disk_read_mbps": disk_read, "disk_write_mbps": disk_write,
+            # Expand layer (specs): host-reported once, shown on demand.
+            # Missing on old Agents -> None, the frontend omits the item.
+            "cpu_cores": host.cpu_cores or None,
+            "cpu_model": host.cpu_model or None,
+            "mem_total_gb": host.mem_total_gb or None,
+            "swap_total_gb": host.swap_total_gb or None,
+            "disk_total_gb": latest["disk_total_gb"] if latest else None,
             # Latest batch id + its points, for the overview's 10 s
             # playback. Empty when the host never reported.
             "batch_id": batch_id,

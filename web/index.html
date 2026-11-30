@@ -77,14 +77,15 @@
       <button class="btn btn-secondary btn-sm" id="btn-show-deleted" data-i18n="show_deleted">显示已删除</button>
       <button class="btn btn-primary" id="btn-add-server" data-i18n="add_server">添加服务器</button>
     </div>
-    <div class="stat-strip">
-      <div class="card"><div class="muted" data-i18n="total_hosts">机器总数</div><b id="stat-total">0</b></div>
-      <div class="card"><div class="muted" data-i18n="status_normal">正常</div><b id="stat-normal">0</b></div>
-      <div class="card"><div class="muted" data-i18n="status_warning">警告</div><b id="stat-warning">0</b></div>
-      <div class="card"><div class="muted" data-i18n="status_critical">严重</div><b id="stat-critical">0</b></div>
-      <div class="card"><div class="muted" data-i18n="status_offline">离线</div><b id="stat-offline">0</b></div>
+    <div class="stat-summary">
+      <span class="stat-item"><span class="muted" data-i18n="total_hosts">机器总数</span> <b id="stat-total">0</b></span>
+      <span class="stat-item"><span class="muted" data-i18n="status_normal">正常</span> <b id="stat-normal">0</b></span>
+      <span class="stat-item"><span class="muted" data-i18n="status_warning">警告</span> <b id="stat-warning">0</b></span>
+      <span class="stat-item"><span class="muted" data-i18n="status_critical">严重</span> <b id="stat-critical">0</b></span>
+      <span class="stat-item"><span class="muted" data-i18n="status_offline">离线</span> <b id="stat-offline">0</b></span>
+      <span class="stat-hint" data-i18n="overview_hint">异常优先 · 实时更新</span>
     </div>
-    <div class="grid grid-overview" id="hosts-grid"></div>
+    <div class="table-wrap hosts-table-wrap" id="hosts-grid"></div>
   </section>
 
   <!-- 详情 -->

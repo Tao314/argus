@@ -2,12 +2,20 @@
  * Real backend fields only (server/app.py):
  *  GET  /api/hosts            -> {hosts:[{agent_id,name,os,arch,status,metric_scope,
  *    cpu_pct,mem_pct,disk_pct,disk_mount,net_rx_mbps,net_tx_mbps,load1,load5,load15,
- *    uptime_sec,agent_version,last_report_at,batch_id,
+ *    uptime_sec,agent_version,last_report_at,last_report_ip,
+ *    swap_pct,disk_read_mbps,disk_write_mbps,batch_id,
  *    points:[{ts,cpu_pct,mem_pct,disk_pct,disk_mount,net_rx_mbps,net_tx_mbps,
- *    load1,load5,load15,uptime_sec}]}], total}
+ *    load1,load5,load15,uptime_sec,swap_pct,disk_read_mbps,disk_write_mbps}],
+ *    processes:[{pid,name,cpu_pct,mem_mb}]}], total}
  *    points = the latest report batch (<=12), oldest first; the overview
- *    plays it back so the card looks live between the Agent's reports
+ *    plays it back so the table looks live between the Agent's reports
  *    (default 10 s sample, 120 s report, 12 real points per batch).
+ *    The overview is a compact table: one row per host (status, node,
+ *    IP, CPU, memory, disk, network, Load, uptime, actions) plus a
+ *    second row of supplementary info (Swap, disk I/O, top process,
+ *    Agent version, system, last update). The Agent never reports a
+ *    total process count or cumulative traffic, so those are not shown.
+ *    Playback is 1 s interpolation: between two adjacent real points the
  *    Playback is 1 s interpolation: between two adjacent real points the
  *    displayed value moves one linear step per second; a real point is
  *    always shown exactly when its time comes, the last real point is
@@ -68,6 +76,7 @@
   var detailSig = ""; // agent_id + status + batch_id + tab + range; rebuild detail only when it changes
   var currentDetailId = null;
   var showDeleted = false;
+  var expandedHosts = {}; // agent_id -> true while its extra layer is open
   var detailTab = "all"; // all/cpu/ram/net/disk/misc; each tab remembers its own range (see detailRanges)
 
   function $(s, r) { return (r || document).querySelector(s); }
@@ -135,8 +144,10 @@
     });
     $("#topbar").style.display = view === "login" ? "none" : "";
     var page = document.querySelector(".page");
-    // Detail charts use the wider 1440px layout (§16); other views stay 1080px.
+    // Detail charts use the wider 1440px layout (§16); the overview
+    // table uses 1320px; other views stay 1080px.
     if (page) page.classList.toggle("detail-page", view === "detail");
+    if (page) page.classList.toggle("overview-page", view === "overview");
     currentView = view;
     stopPoll(); stopDisplay();
     if (view === "overview") { loadOverview(); restartPoll(loadOverview); startDisplay(); }
@@ -181,6 +192,26 @@
       return (d ? d + "d " : "") + h + "h " + m + "m";
     }
     return (d ? d + "天 " : "") + h + "小时 " + m + "分钟";
+  }
+  // Compact uptime for the overview table: "19d 1h", "1h 52m", "52m".
+  function fmtUptimeShort(sec) {
+    if (sec == null) return "N/A";
+    var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+    if (d) return d + "d " + h + "h";
+    if (h) return h + "h " + m + "m";
+    return m + "m";
+  }
+  // Top CPU process of the latest batch snapshot ("nginx 7.2%"). The
+  // Agent only reports the Top 10 snapshot, never a total process
+  // count, so no count is shown here — a count would be invented.
+  function topProcText(procs) {
+    var p = (procs && procs.length) ? procs[0] : null;
+    return p ? p.name + " " + fmtNum(p.cpu_pct) + "%" : "—";
+  }
+  // Disk I/O, one item: "读 1.2 MB/s 写 0.8 MB/s" (stored in Mbps).
+  function diskIoText(r, w) {
+    if (r == null && w == null) return "N/A";
+    return t("disk_read") + " " + fmtMBps(r) + "  " + t("disk_write") + " " + fmtMBps(w);
   }
   function fmtTime(iso) {
     if (!iso) return "N/A";
@@ -279,18 +310,58 @@
       if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
     });
   }
-  function metricBar(label, value, status, extra, field) {
+  // Mini progress bar + percentage for one table cell, stacked:
+  // label + value on top, 4px bar below. The label only shows on
+  // mobile (desktop has the column header). The <i> keeps the 1 s
+  // linear width transition from style.css (.bar > i); the offline
+  // bar (.bar.off) has transition:none.
+  function miniBar(field, value, status, label, tail) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    var valAttr = field ? ' data-field="' + field + '"' : "";
-    var barAttr = field ? ' data-bar="' + field + '"' : "";
-    // The disk mount lives in its own span (always present for disk) so
-    // playback can update it in place.
-    var extraHtml = field === "disk"
-      ? ' <span data-field="disk-mount">' + esc(extra || "") + "</span>"
-      : (extra ? " · " + esc(extra) : "");
-    return '<div class="metric"><div class="metric-label"><span>' + esc(label) + extraHtml +
-      '</span><span class="metric-value"' + valAttr + ">" + fmtPct(value) + "</span></div>" +
-      '<div class="bar ' + barClass(value, status) + '"><i' + barAttr + ' style="width:' + pct + '%"></i></div></div>';
+    return '<div class="cell-bar"><div class="cb-top"><span class="cb-label">' + esc(label) + '</span>' +
+      '<span class="metric-value" data-field="' + field + '">' + fmtPct(value) + "</span></div>" +
+      '<div class="bar ' + barClass(value, status) + '"><i data-bar="' + field + '" style="width:' + pct + '%"></i></div>' + (tail || "") + "</div>";
+  }
+  // Mobile auxiliary row (one line, 11px muted): IP + network +
+  // Load 1 + Uptime + Last Seen. Shown only below 900px; on desktop
+  // these are main-row columns and this row is hidden by CSS.
+  // Values carry data-field so the 1 s tick updates them in place.
+  function auxRowHTML(h) {
+    var net = (h.net_rx_mbps == null && h.net_tx_mbps == null)
+      ? "N/A"
+      : "↓ " + fmtNum(h.net_rx_mbps) + " ↑ " + fmtNum(h.net_tx_mbps);
+    return '<span class="aux-item aux-ip" data-copy="' + esc(h.last_report_ip || "") + '" title="' + esc(h.last_report_ip || "N/A") + '">' + esc(h.last_report_ip || "N/A") + "</span>" +
+      '<span class="aux-item"><span data-field="net">' + esc(net) + "</span></span>" +
+      '<span class="aux-item">L <span data-field="load1">' + fmtNum(h.load1) + "</span></span>" +
+      '<span class="aux-item"><span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></span>" +
+      '<span class="aux-item"><span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' + esc(fmtRel(h.last_report_at)) + "</span></span>";
+  }
+  // Expandable extra layer (Swap, disk I/O, top process, Agent,
+  // specs). Items with no data are omitted, never zero-filled or
+  // shown as N/A placeholders. Swap and disk I/O tick every second;
+  // the rest is per-batch / per-host data, refreshed on new batches.
+  function extraRowHTML(h) {
+    var items = [];
+    if (h.swap_pct != null) {
+      var sw = fmtPct(h.swap_pct);
+      if (h.swap_total_gb) sw += " · " + fmtNum(h.swap_pct / 100 * h.swap_total_gb, " / ") + fmtNum(h.swap_total_gb, " GB");
+      items.push('<span class="x-item">Swap <b><span data-field="swap">' + esc(sw) + "</span></b></span>");
+    }
+    if (h.disk_read_mbps != null || h.disk_write_mbps != null) {
+      items.push('<span class="x-item">' + esc(t("disk_read")) + "/" + esc(t("disk_write")) + ' <b><span data-field="diskio">' + esc(diskIoText(h.disk_read_mbps, h.disk_write_mbps)) + "</span></b></span>");
+    }
+    var tp = topProcText(h.processes);
+    if (tp !== "—") items.push('<span class="x-item">' + esc(t("top_process")) + ' <b><span data-field="topproc">' + esc(tp) + "</span></b></span>");
+    if (h.agent_version) items.push('<span class="x-item">Agent <b>' + esc(h.agent_version) + "</b></span>");
+    var cpuSpec = (h.cpu_cores ? h.cpu_cores + " / " : "") + (h.cpu_model || "");
+    if (cpuSpec) items.push('<span class="x-item">' + esc(t("cpu_cores")) + " <b>" + esc(cpuSpec) + "</b></span>");
+    if (h.mem_total_gb) items.push('<span class="x-item">' + esc(t("mem_total")) + " <b>" + fmtNum(h.mem_total_gb, " GB") + "</b></span>");
+    if (h.disk_total_gb) items.push('<span class="x-item">' + esc(t("disk_total")) + " <b>" + fmtNum(h.disk_total_gb, " GB") + "</b></span>");
+    var sys = (h.os || "") + (h.arch ? " · " + h.arch : "");
+    if (sys) items.push('<span class="x-item">' + esc(sys) + "</span>");
+    var acts = '<span class="x-actions">' +
+      '<button class="btn btn-secondary btn-xs" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
+      '<button class="btn btn-danger btn-xs" data-act="delete">' + esc(t("delete_host")) + "</button></span>";
+    return items.join("") + acts;
   }
   function renderOverview(hosts, deletedView) {
     var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
@@ -306,62 +377,127 @@
       overviewSig = ""; playback = {};
       return;
     }
-    // Rebuild the cards only when the host set or a status changes.
+    // Rebuild the table only when the host set or a status changes.
     // (Order-insensitive: within one status the backend order moves
-    // with last_report_at, and that must not reshuffle the cards.)
-    // Otherwise the 1 s display tick only updates numbers in place, so the
-    // cards never flicker or jump while the values move.
+    // with last_report_at, and that must not reshuffle the rows.)
+    // Otherwise the 1 s display tick only updates numbers in place, so
+    // the rows never flicker or jump while the values move.
     var sig = hosts.map(function (h) { return h.agent_id + ":" + h.status; }).sort().join("|") +
       (deletedView ? "|del" : "");
     if (sig === overviewSig && grid.children.length) return;
     overviewSig = sig;
-    grid.innerHTML = hosts.map(function (h) {
+    // Compact list, one host per main row (ChatGPT layout design
+    // ~/workspace/argus-overview-layout-design.md, §11): desktop is
+    // a single-row table (status, node, IP, CPU, RAM, Disk, network,
+    // Load, Uptime, Last Seen + expand); below 900px the same rows
+    // become a two-line list (main row + auxiliary row, extra layer
+    // collapsed by default). The backend already sorts abnormal-first
+    // (Offline > Critical > Warning > Normal). Reissue / delete live
+    // in the expand layer (and on the detail page), not as small
+    // buttons on the main row.
+    var head = '<div class="table-wrap hosts-table-wrap"><table class="hosts-table"><thead><tr>' +
+      "<th>" + esc(t("th_status")) + "</th>" +
+      "<th>" + esc(t("th_node")) + "</th>" +
+      '<th class="col-ip">IP</th>' +
+      "<th>" + esc(t("cpu")) + "</th>" +
+      "<th>" + esc(t("memory")) + "</th>" +
+      '<th class="col-disk">' + esc(t("disk")) + "</th>" +
+      "<th>" + esc(t("network")) + " (Mbps)</th>" +
+      "<th>" + esc(t("load")) + "</th>" +
+      "<th>" + esc(t("uptime")) + "</th>" +
+      "<th>" + esc(t("last_seen")) + "</th>" +
+      '<th class="col-x"></th>' +
+      "</tr></thead><tbody>";
+    grid.innerHTML = head + hosts.map(function (h) {
       var off = h.status === "Offline";
       var net = (h.net_rx_mbps == null && h.net_tx_mbps == null)
         ? "N/A"
-        : "↓ " + fmtNum(h.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(h.net_tx_mbps, " Mbps");
+        : "↓ " + fmtNum(h.net_rx_mbps) + " ↑ " + fmtNum(h.net_tx_mbps);
       var scope = h.metric_scope === "container"
         ? '<span class="faint"> · ' + esc(t("scope_container")) + "</span>" : "";
       var badge = deletedView
         ? '<span class="badge badge-offline"><i class="bi">⊘</i>' + esc(t("deleted_badge")) + "</span>"
         : statusBadge(h.status);
-      var foot = deletedView
-        ? '<div class="muted" style="margin-top:4px">' +
+      var nameCell = "<b title=\"" + esc(h.name) + "\">" + esc(h.name) + "</b>" + scope;
+      if (deletedView) {
+        nameCell += '<div class="muted" style="font-size:12px">' +
           esc(h.cleanup_confirmed ? t("cleanup_confirmed") : t("cleanup_pending")) +
-          (h.deleted_at ? " · " + fmtTime(h.deleted_at) : "") + "</div>"
-        : (off
-          ? '<div class="muted" style="margin-top:4px">⚠ ' + esc(t("last_known")) + " · " + esc(t("last_seen")) + ": " + '<span data-field="lastseen">' + fmtTime(h.last_report_at) + "</span></div>"
-          : '<div class="muted" style="margin-top:4px">' + esc(t("last_seen")) + ": " + '<span data-field="lastseen">' + fmtTime(h.last_report_at) + "</span></div>") +
-          '<div class="row" style="margin-top:10px">' +
-          '<button class="btn btn-secondary btn-sm" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
-          '<button class="btn btn-danger btn-sm" data-act="delete">' + esc(t("delete_host")) + "</button></div>";
-      return '<article class="card host-card' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
-        '<div class="row-between"><b>' + esc(h.name) + "</b>" + badge + "</div>" +
-        '<div class="muted">' + esc(h.os || "") + (h.arch ? " · " + esc(h.arch) : "") + scope + "</div>" +
-        metricBar(t("cpu"), h.cpu_pct, h.status, "", "cpu") +
-        metricBar(t("memory"), h.mem_pct, h.status, "", "mem") +
-        metricBar(t("disk"), h.disk_pct, h.status, h.disk_mount ? t("disk_worst") + " " + h.disk_mount : "", "disk") +
-        '<div class="metric"><div class="metric-label"><span>' + esc(t("network")) + '</span><span class="metric-value" data-field="net">' + esc(net) + "</span></div></div>" +
-        '<div class="metric"><div class="metric-label"><span>' + esc(t("load")) + '</span><span class="metric-value">' +
-        '<span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
+          (h.deleted_at ? " · " + fmtTime(h.deleted_at) : "") + "</div>";
+      }
+      var expanded = !!expandedHosts[h.agent_id];
+      var main = '<tr class="host-row' + (off ? " offline" : "") + (expanded ? " expanded" : "") + '" data-id="' + esc(h.agent_id) + '">' +
+        '<td class="col-status">' + badge + "</td>" +
+        '<td class="col-name">' + nameCell + "</td>" +
+        '<td class="col-ip mono"><span class="ip-copy" data-copy="' + esc(h.last_report_ip || "") + '" title="' + esc(h.last_report_ip || "N/A") + '">' + esc(h.last_report_ip || "N/A") + "</span></td>" +
+        "<td>" + miniBar("cpu", h.cpu_pct, h.status, t("cpu")) + "</td>" +
+        "<td>" + miniBar("mem", h.mem_pct, h.status, t("memory")) + "</td>" +
+        '<td class="col-disk">' + miniBar("disk", h.disk_pct, h.status, t("disk"),
+          ' <span class="faint" data-field="disk-mount">' + esc(h.disk_mount || "") + "</span>") + "</td>" +
+        '<td class="col-net num"><span class="metric-value" data-field="net">' + esc(net) + "</span></td>" +
+        '<td class="col-load num"><span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
         '<span data-field="load5">' + fmtNum(h.load5) + "</span> / " +
-        '<span data-field="load15">' + fmtNum(h.load15) + "</span></span></div></div>" +
-        '<div class="muted" style="margin-top:8px">' + esc(t("uptime")) + ": " + '<span data-field="uptime">' + fmtUptime(h.uptime_sec) + "</span>" +
-        " · " + esc(t("agent_version")) + ": " + esc(h.agent_version || "N/A") + "</div>" +
-        foot +
-        "</article>";
-    }).join("");
-    $all(".host-card", grid).forEach(function (el) {
+        '<span data-field="load15">' + fmtNum(h.load15) + "</span></td>" +
+        '<td class="col-uptime num"><span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></td>" +
+        '<td class="col-lastseen num"><span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' + esc(fmtRel(h.last_report_at)) + "</span></td>" +
+        '<td class="col-x"><button class="expand-btn" data-act="expand" aria-expanded="' + (expanded ? "true" : "false") + '" aria-label="' + esc(t("expand_extra")) + '">⌄</button></td>' +
+        "</tr>";
+      var sub = '<tr class="row-sub' + (off ? " offline" : "") + '"><td colspan="11">' + auxRowHTML(h) + "</td></tr>";
+      var extra = '<tr class="row-extra' + (off ? " offline" : "") + (expanded ? " open" : "") + '"><td colspan="11">' + extraRowHTML(h) + "</td></tr>";
+      return main + sub + extra;
+    }).join("") + "</tbody></table></div>";
+    $all(".host-row", grid).forEach(function (el) {
       el.addEventListener("click", function (e) {
-        if (e.target.closest("button")) return; // action buttons handle themselves
+        if (e.target.closest("button") || e.target.closest("[data-copy]")) return; // expand / IP copy handle themselves
         if (showDeleted) return; // deleted hosts have no detail page
         go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id")));
       });
-      var re = el.querySelector('[data-act="reissue"]');
-      if (re) re.addEventListener("click", function (e) { e.stopPropagation(); openReissueModal(el.getAttribute("data-id")); });
-      var del = el.querySelector('[data-act="delete"]');
-      if (del) del.addEventListener("click", function (e) { e.stopPropagation(); openDeleteModal(el.getAttribute("data-id")); });
+      var xb = el.querySelector('[data-act="expand"]');
+      if (xb) xb.addEventListener("click", function (e) {
+        e.stopPropagation();
+        toggleExtra(el.getAttribute("data-id"));
+      });
     });
+    $all(".row-sub", grid).forEach(function (el) {
+      el.addEventListener("click", function (e) {
+        if (e.target.closest("[data-copy]")) return; // IP copy handles itself
+        if (showDeleted) return;
+        var main = el.previousElementSibling;
+        if (main) go("#/hosts/" + encodeURIComponent(main.getAttribute("data-id")));
+      });
+    });
+    $all("[data-copy]", grid).forEach(function (el) {
+      el.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var ip = el.getAttribute("data-copy");
+        if (!ip) return;
+        copyText(ip).then(function () { toast(t("copied")); }, function () {});
+      });
+    });
+    $all(".row-extra [data-act]", grid).forEach(function (btn) {
+      btn.addEventListener("click", function (e) {
+        e.stopPropagation();
+        var tr = btn.closest("tr");
+        var main = tr ? tr.previousElementSibling.previousElementSibling : null;
+        var id = main ? main.getAttribute("data-id") : null;
+        if (!id) return;
+        if (btn.getAttribute("data-act") === "reissue") openReissueModal(id);
+        else openDeleteModal(id);
+      });
+    });
+  }
+  // Expand / collapse one host's extra layer. Expanding never moves
+  // the row, never changes the sort order, and the state survives the
+  // next rebuild (renderOverview re-applies it from expandedHosts).
+  function toggleExtra(agentId) {
+    var card = gridCard(agentId);
+    if (!card) return;
+    var extra = card.nextElementSibling && card.nextElementSibling.nextElementSibling;
+    if (!extra || !extra.classList || !extra.classList.contains("row-extra")) return;
+    var open = !extra.classList.contains("open");
+    if (open) { expandedHosts[agentId] = true; extra.classList.add("open"); card.classList.add("expanded"); }
+    else { delete expandedHosts[agentId]; extra.classList.remove("open"); card.classList.remove("expanded"); }
+    var xb = card.querySelector('[data-act="expand"]');
+    if (xb) xb.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
   /* ---------- 1 s interpolated playback (overview + detail) ----------
@@ -402,7 +538,11 @@
       load1: lerpNum(p0.load1, p1.load1, frac),
       load5: lerpNum(p0.load5, p1.load5, frac),
       load15: lerpNum(p0.load15, p1.load15, frac),
-      uptime_sec: lerpNum(p0.uptime_sec, p1.uptime_sec, frac)
+      uptime_sec: lerpNum(p0.uptime_sec, p1.uptime_sec, frac),
+      // Second-row rates interpolate like the network rate.
+      swap_pct: lerpNum(p0.swap_pct, p1.swap_pct, frac),
+      disk_read_mbps: lerpNum(p0.disk_read_mbps, p1.disk_read_mbps, frac),
+      disk_write_mbps: lerpNum(p0.disk_write_mbps, p1.disk_write_mbps, frac)
     };
   }
   // The point to display right now, without stepping: the next real
@@ -776,31 +916,59 @@
       bar.parentElement.className = "bar " + barClass(value, status);
     }
   }
+  // A host owns three sibling <tr>s: main row, auxiliary row
+  // (mobile only), extra row (collapsed by default). Several fields
+  // (net, load1, uptime, lastseen) exist in both the main row and the
+  // auxiliary row, so updates must touch every match, not just the
+  // first one found in the main row.
+  function hostRows(card) {
+    var rows = [card];
+    var n = card.nextElementSibling;
+    if (n && n.classList && n.classList.contains("row-sub")) { rows.push(n); n = n.nextElementSibling; }
+    if (n && n.classList && n.classList.contains("row-extra")) rows.push(n);
+    return rows;
+  }
+  function setFieldAll(rows, field, text) {
+    rows.forEach(function (r) {
+      $all('[data-field="' + field + '"]', r).forEach(function (el) { el.textContent = text; });
+    });
+  }
   function paintValues(card, vals, h) {
+    var rows = hostRows(card);
     setMetric(card, "cpu", vals.cpu_pct, h.status);
     setMetric(card, "mem", vals.mem_pct, h.status);
     setMetric(card, "disk", vals.disk_pct, h.status);
-    var dm = card.querySelector('[data-field="disk-mount"]');
-    if (dm) dm.textContent = vals.disk_mount ? t("disk_worst") + " " + vals.disk_mount : "";
-    var net = card.querySelector('[data-field="net"]');
-    if (net) {
-      net.textContent = (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
-        ? "N/A"
-        : "↓ " + fmtNum(vals.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(vals.net_tx_mbps, " Mbps");
-    }
+    setFieldAll(rows, "disk-mount", vals.disk_mount || "");
+    setFieldAll(rows, "net", (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
+      ? "N/A"
+      : "↓ " + fmtNum(vals.net_rx_mbps) + " ↑ " + fmtNum(vals.net_tx_mbps));
     // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
     ["load1", "load5", "load15"].forEach(function (k) {
-      var el = card.querySelector('[data-field="' + k + '"]');
-      if (el) el.textContent = fmtNum(vals[k]);
+      setFieldAll(rows, k, fmtNum(vals[k]));
     });
-    var up = card.querySelector('[data-field="uptime"]');
-    if (up) up.textContent = fmtUptime(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec);
-    var ls = card.querySelector('[data-field="lastseen"]');
-    if (ls) ls.textContent = fmtTime(h.last_report_at);
+    setFieldAll(rows, "uptime", fmtUptimeShort(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec));
+    // Last Seen (main-row column + auxiliary row): relative time,
+    // full time in the tooltip. Offline rows keep last-known values
+    // (their playback state was deleted in syncPlayback).
+    rows.forEach(function (r) {
+      $all('[data-field="lastseen"]', r).forEach(function (ls) {
+        ls.textContent = fmtRel(h.last_report_at);
+        if (ls.setAttribute) ls.setAttribute("title", fmtTime(h.last_report_at));
+      });
+    });
+    // Extra layer: Swap (with used/total when the total is known) and
+    // disk I/O update on every 1 s tick; top process is per-batch.
+    if (vals.swap_pct != null) {
+      var sw = fmtPct(vals.swap_pct);
+      if (h.swap_total_gb) sw += " · " + fmtNum(vals.swap_pct / 100 * h.swap_total_gb, " / ") + fmtNum(h.swap_total_gb, " GB");
+      setFieldAll(rows, "swap", sw);
+    }
+    setFieldAll(rows, "diskio", diskIoText(vals.disk_read_mbps, vals.disk_write_mbps));
+    setFieldAll(rows, "topproc", topProcText(h.processes));
   }
   function gridCard(agentId) {
     var grid = $("#hosts-grid");
-    return grid ? grid.querySelector('.host-card[data-id="' + agentId + '"]') : null;
+    return grid ? grid.querySelector('.host-row[data-id="' + agentId + '"]') : null;
   }
   /* ---------- detail ---------- */
   function loadDetail() {
