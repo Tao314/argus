@@ -112,5 +112,8 @@ def install_command(agent_id: str, token: str, request=None) -> str:
     # (ARGUS_PUBLIC_URL only overrides it); never hard-coded, so each
     # deployment's command carries its own address.
     base = public_centre_url(request)
-    return (f"curl -fsSL {base}/install.sh | sudo bash -s -- "
+    # 不加 sudo：脚本内已要求 root（id -u 检查），非 root 会明确提示
+    # 用 root 或 sudo 运行；最小化系统常无 sudo，硬编码 sudo 会让
+    # root 用户第一步就失败。
+    return (f"curl -fsSL {base}/install.sh | bash -s -- "
             f"--centre {base} {agent_id} {token}")

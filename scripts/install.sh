@@ -4,7 +4,9 @@
 # 或环境变量 ARGUS_CENTRE_URL。每个部署者从自己后台复制的安装命令里
 # 就带自己的地址。
 #
-#   curl -fsSL <中心地址>/install.sh | sudo bash -s -- --centre <中心地址> <agent-id> <token>
+#   curl -fsSL <中心地址>/install.sh | bash -s -- --centre <中心地址> <agent-id> <token>
+# （不加 sudo：脚本内已要求 root，非 root 会明确提示用 root 或 sudo 运行；
+#  最小化系统常无 sudo，硬编码 sudo 会让 root 用户第一步就失败。）
 #
 # 调试/测试可用环境变量：
 #   ARGUS_AGENT_BINARY=/path/to/argus-agent   # 用本地二进制，跳过下载
@@ -57,7 +59,7 @@ CONFIG_DIR="/etc/argus-agent"
 DATA_DIR="/var/lib/argus-agent"
 BIN="$INSTALL_DIR/argus-agent"
 TMPBIN="$(mktemp)"
-trap 'rm -f "$TMPBIN"' EXIT
+trap 'rm -f "$TMPBIN" "$TMPBIN.sha256"' EXIT
 
 if [ -n "${ARGUS_AGENT_BINARY:-}" ]; then
     echo "使用本地二进制 $ARGUS_AGENT_BINARY（测试模式）。"
@@ -74,7 +76,14 @@ else
     if ! curl -fsSL -o "$TMPBIN.sha256" "$URL.sha256"; then
         echo "错误：拿不到校验文件 $URL.sha256，拒绝安装未经校验的二进制。" >&2; exit 1
     fi
-    (cd "$(dirname "$TMPBIN")" && sha256sum -c "$TMPBIN.sha256") || { echo "错误：SHA-256 校验失败。" >&2; exit 1; }
+    # .sha256 文件里是裸文件名（release-agent.sh 生成的 "哈希  文件名"），
+    # 与 mktemp 的临时文件名对不上，不能直接 sha256sum -c 该文件；
+    # 只取第一列哈希值，与临时文件比对。
+    EXPECTED="$(awk '{print $1}' "$TMPBIN.sha256")"
+    if ! printf '%s' "$EXPECTED" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "错误：校验文件格式不对，拒绝安装未经校验的二进制。" >&2; exit 1
+    fi
+    echo "$EXPECTED  $TMPBIN" | sha256sum -c - || { echo "错误：SHA-256 校验失败。" >&2; exit 1; }
 fi
 
 chmod +x "$TMPBIN"
