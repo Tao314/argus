@@ -16,17 +16,23 @@ from .email_codes import (
 )
 from .models import (
     DEFAULT_TENANT, DiskPoint, Host, MetricBatch, MetricPoint, ProcessPoint,
-    User, UserSession,
+    Setting, User, UserSession,
 )
 from .schemas import (
-    AdminCreateUserRequest, HostCreate, HostRegistered, IntervalSettings,
-    LoginRequest, RegisterRequest, SendCodeRequest, TokenOut, UserOut,
+    AdminCreateUserRequest, ChangeEmailRequest, ChangePasswordRequest,
+    HostCreate, HostRegistered, HostRename, IntervalSettings,
+    LoginRequest, RegisterRequest, SendCodeRequest, SystemSettings,
+    SystemSettingsUpdate, TokenOut, UserOut,
     ReportBatch,
 )
 from .settings import get_intervals, set_intervals, validate_intervals
 from .security import (
     hash_password, install_command, new_agent_id, new_token, token_hash,
-    token_matches, verify_password,
+    token_matches, verify_password, public_centre_url,
+)
+from .system_settings import (
+    find_public_tenant, get_public_token, get_system_settings,
+    set_public_token, set_system_settings, validate_system_update,
 )
 from .status import STATUS_ORDER, compute_status, p95, summarize
 from .version import APP_VERSION, get_desired_agent_version, rollout_percent
@@ -117,6 +123,20 @@ def _require_admin(user: User = Depends(_current_user)) -> User:
         raise HTTPException(status_code=403, detail="需要管理员权限")
     return user
 
+
+def _optional_user(authorization: str | None = Header(default=None),
+                   db: Session = Depends(get_session),
+                   x_tenant_id: str | None = Header(default=None)) -> User | None:
+    """Logged-in user, or None when no (valid) token is presented.
+    Never raises: used by endpoints that serve both authed and
+    anonymous purposes (send-code)."""
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    try:
+        return _current_user(authorization, db, x_tenant_id)
+    except HTTPException:
+        return None
+
 @asynccontextmanager
 async def _lifespan(_app):
     Base.metadata.create_all(bind=engine)
@@ -182,15 +202,30 @@ def version():
 
 @app.post("/api/auth/send-code")
 def send_code(body: SendCodeRequest, db: Session = Depends(get_session),
-              x_tenant_id: str | None = Header(default=None)):
+              x_tenant_id: str | None = Header(default=None),
+              user: User | None = Depends(_optional_user)):
     tenant = _tenant(x_tenant_id)
-    if body.purpose != "register":
+    if body.purpose == "change-email":
+        # New-email verification: only for a logged-in user, and the
+        # new address must not already belong to another user here.
+        if user is None:
+            raise HTTPException(status_code=401, detail="未登录")
+        email = norm_email(body.email)
+        if email is None:
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+        if email == user.email:
+            raise HTTPException(status_code=400, detail="新邮箱与当前邮箱相同")
+        taken = db.query(User).filter_by(tenant_id=tenant, email=email).one_or_none()
+        if taken is not None:
+            raise HTTPException(status_code=409, detail="该邮箱已被使用")
+    elif body.purpose == "register":
+        if not _registration_open(db, tenant):
+            raise HTTPException(status_code=403, detail="注册已关闭")
+        email = norm_email(body.email)
+        if email is None:
+            raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    else:
         raise HTTPException(status_code=400, detail="不支持的用途")
-    email = norm_email(body.email)
-    if email is None:
-        raise HTTPException(status_code=400, detail="邮箱格式不正确")
-    if not _registration_open(db, tenant):
-        raise HTTPException(status_code=403, detail="注册已关闭")
     try:
         err = issue_code(db, tenant, email, body.purpose)
     except Exception:
@@ -250,6 +285,58 @@ def me(user: User = Depends(_current_user)):
     return _user_out(user)
 
 
+@app.post("/api/auth/change-password")
+def change_password(body: ChangePasswordRequest,
+                    db: Session = Depends(get_session),
+                    user: User = Depends(_current_user),
+                    authorization: str | None = Header(default=None)):
+    """Change my password: current password must match. Other sessions
+    of this user are revoked (the caller keeps theirs)."""
+    if not verify_password(body.current_password, user.password_hash):
+        raise HTTPException(status_code=401, detail="当前密码不正确")
+    user.password_hash = hash_password(body.new_password)
+    # Revoke every other session; keep the one making this call.
+    current_hash = ""
+    if authorization and authorization.startswith("Bearer "):
+        current_hash = token_hash(authorization[len("Bearer "):].strip())
+    db.query(UserSession).filter(
+        UserSession.user_id == user.id,
+        UserSession.token_hash != current_hash).delete(synchronize_session=False)
+    db.commit()
+    return {"ok": True}
+
+
+@app.post("/api/auth/change-email", response_model=UserOut)
+def change_email(body: ChangeEmailRequest,
+                 db: Session = Depends(get_session),
+                 user: User = Depends(_current_user)):
+    """Change my email after verifying a code sent to the NEW address
+    (purpose "change-email", same email_codes mechanism as register).
+    Sessions stay valid: they are keyed by token, not by email."""
+    tenant = user.tenant_id
+    email = norm_email(body.new_email)
+    if email is None:
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    if email == user.email:
+        raise HTTPException(status_code=400, detail="新邮箱与当前邮箱相同")
+    taken = db.query(User).filter_by(tenant_id=tenant, email=email).one_or_none()
+    if taken is not None:
+        raise HTTPException(status_code=409, detail="该邮箱已被使用")
+    err = verify_code(db, tenant, email, "change-email", body.code)
+    if err is not None:
+        detail = {
+            "code not found or expired": "验证码不存在或已失效，请重新获取",
+            "code expired": "验证码已过期，请重新获取",
+            "too many attempts": "验证码错误次数过多，请重新获取",
+            "wrong code": "验证码不正确",
+        }.get(err, "验证码不正确")
+        raise HTTPException(status_code=400, detail=detail)
+    user.email = email
+    db.commit()
+    db.refresh(user)
+    return _user_out(user)
+
+
 @app.post("/api/admin/users", response_model=UserOut, status_code=201)
 def admin_create_user(body: AdminCreateUserRequest,
                       db: Session = Depends(get_session),
@@ -295,6 +382,67 @@ def put_interval_settings(body: IntervalSettings,
     set_intervals(db, _tenant(x_tenant_id),
                   body.sample_interval_sec, body.report_interval_sec)
     return body
+
+
+def _system_settings_out(db: Session, tenant: str, request: Request) -> SystemSettings:
+    """Effective system settings + the public URL (only while the
+    public page is enabled; the token itself is never returned)."""
+    values = get_system_settings(db, tenant)
+    url = None
+    if values["public_enabled"] and get_public_token(db, tenant):
+        url = public_centre_url(request) + "/public/" + get_public_token(db, tenant)
+    return SystemSettings(**values, public_url=url)
+
+
+@app.get("/api/settings/system", response_model=SystemSettings)
+def get_system_settings_endpoint(request: Request,
+                                 db: Session = Depends(get_session),
+                                 user: User = Depends(_current_user),
+                                 x_tenant_id: str | None = Header(default=None)):
+    """Tenant system settings (any logged-in user can read)."""
+    return _system_settings_out(db, _tenant(x_tenant_id), request)
+
+
+@app.put("/api/settings/system", response_model=SystemSettings)
+def put_system_settings(body: SystemSettingsUpdate,
+                        request: Request,
+                        db: Session = Depends(get_session),
+                        admin: User = Depends(_require_admin),
+                        x_tenant_id: str | None = Header(default=None)):
+    """Update tenant system settings (admin only). Partial: only the
+    fields present are changed; illegal values are rejected, never
+    stored. Enabling the public page mints its token on first use;
+    disabling it makes the old link stop working at once.
+
+    CONFIG STORAGE ONLY: alert conditions and monitoring toggles are
+    stored here, but the alert-evaluation engine and the Agent-side
+    toggles are not implemented yet — nothing here executes an alert."""
+    tenant = _tenant(x_tenant_id)
+    patch = body.model_dump(exclude_unset=True)
+    current = get_system_settings(db, tenant)
+    err = validate_system_update(patch, current)
+    if err is not None:
+        raise HTTPException(status_code=400, detail=err)
+    if patch.get("public_enabled") is True and not get_public_token(db, tenant):
+        import secrets as _secrets
+        set_public_token(db, tenant, _secrets.token_hex(16))
+    set_system_settings(db, tenant, patch)
+    return _system_settings_out(db, tenant, request)
+
+
+@app.post("/api/settings/system/public/regenerate", response_model=SystemSettings)
+def regenerate_public_token(request: Request,
+                            db: Session = Depends(get_session),
+                            admin: User = Depends(_require_admin),
+                            x_tenant_id: str | None = Header(default=None)):
+    """Mint a fresh public-page token; the old link stops working at
+    once. Only while the public page is enabled."""
+    import secrets as _secrets
+    tenant = _tenant(x_tenant_id)
+    if not get_system_settings(db, tenant)["public_enabled"]:
+        raise HTTPException(status_code=400, detail="公开状态页未开启")
+    set_public_token(db, tenant, _secrets.token_hex(16))
+    return _system_settings_out(db, tenant, request)
 
 
 @app.post("/api/hosts", response_model=HostRegistered, status_code=201)
@@ -450,6 +598,22 @@ def reissue_install(agent_id: str, request: Request,
                           bootstrap_token=token,
                           install_command=install_command(host.agent_id, token,
                                                           request))
+
+
+@app.put("/api/hosts/{agent_id}")
+def rename_host(agent_id: str, body: HostRename,
+                db: Session = Depends(get_session),
+                user: User = Depends(_current_user),
+                x_tenant_id: str | None = Header(default=None)):
+    """Rename a host (login required). Only the display name changes;
+    agent_id, tokens and history are untouched."""
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    if host.deleted:
+        raise HTTPException(status_code=404, detail="host not found")
+    host.name = body.name.strip()
+    db.commit()
+    return {"agent_id": host.agent_id, "name": host.name}
 
 
 @app.delete("/api/hosts/{agent_id}")
@@ -816,6 +980,62 @@ def host_history(agent_id: str, range: str = "3h",
             "from": start.isoformat(), "to": now.isoformat(),
             "bucket_sec": bucket_sec, "points": points,
             "stats": stats, "mounts": mounts, "disk_mounts": disk_mounts}
+
+
+# --- 公开状态页：无需登录，只读基础指标 ---
+# A valid token proves the tenant enabled the page; a wrong token,
+# or a disabled page, is a plain 404 — never a hint that the tenant
+# or the token exists. The rows carry status + basic metrics only:
+# no IP, no Agent version, no processes, no specs, no history points.
+def _public_host_rows(db: Session, tenant: str):
+    now = datetime.now(timezone.utc)
+    hosts = db.execute(
+        select(Host).where(Host.tenant_id == tenant, Host.deleted == False)
+        .order_by(Host.created_at)).scalars().all()
+    rows = []
+    for host in hosts:
+        _batch_id, points = _latest_batch_points(db, tenant, host.id)
+        latest = points[-1] if points else None
+        cpu = latest["cpu_pct"] if latest else None
+        mem = latest["mem_pct"] if latest else None
+        disk = latest["disk_pct"] if latest else None
+        status = compute_status(host.last_report_at, host.report_interval_sec,
+                                cpu, mem, disk, now=now)
+        rows.append({
+            "agent_id": host.agent_id, "name": host.name, "os": host.os,
+            "status": status,
+            "cpu_pct": cpu, "mem_pct": mem, "disk_pct": disk,
+            "disk_mount": latest["disk_mount"] if latest else None,
+            "net_rx_mbps": latest["net_rx_mbps"] if latest else None,
+            "net_tx_mbps": latest["net_tx_mbps"] if latest else None,
+            "load1": latest["load1"] if latest else None,
+            "load5": latest["load5"] if latest else None,
+            "load15": latest["load15"] if latest else None,
+            "uptime_sec": latest["uptime_sec"] if latest else None,
+            "last_report_at": _iso_utc(host.last_report_at),
+        })
+    rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
+                             r["last_report_at"] or ""))
+    return rows
+
+
+@app.get("/api/public/{token}/hosts")
+def public_hosts(token: str, db: Session = Depends(get_session)):
+    tenant = find_public_tenant(db, token)
+    if tenant is None or not get_system_settings(db, tenant)["public_enabled"]:
+        raise HTTPException(status_code=404, detail="not found")
+    return {"hosts": _public_host_rows(db, tenant)}
+
+
+@app.get("/public/{token}")
+def public_page(token: str, db: Session = Depends(get_session)):
+    tenant = find_public_tenant(db, token)
+    if tenant is None or not get_system_settings(db, tenant)["public_enabled"]:
+        raise HTTPException(status_code=404, detail="not found")
+    index_html = _WEB_DIR / "index.html"
+    if index_html.is_file():
+        return FileResponse(index_html, media_type="text/html")
+    raise HTTPException(status_code=404, detail="not found")
 
 
 # --- 静态托管：API 路由之后、静态挂载之前注册，勿调顺序 ---

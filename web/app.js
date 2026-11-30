@@ -45,12 +45,20 @@
  *    the 1 s interpolation — that lives only on the overview cards.
  *  POST /api/hosts            -> {agent_id,name,bootstrap_token,install_command}
  *  POST /api/hosts/{id}/reissue-install -> {agent_id,name,bootstrap_token,install_command}
+ *  PUT  /api/hosts/{id}        {name} -> {agent_id,name} (rename)
  *  DELETE /api/hosts/{id}     -> {deleted:true, agent_id} (same for unknown ids)
  *  GET  /api/hosts?deleted=1  -> deleted hosts only (with deleted_at, cleanup_confirmed)
- *  POST /api/auth/send-code   {email,purpose:"register"} -> {sent:true}
+ *  POST /api/auth/send-code   {email,purpose:"register"|"change-email"} -> {sent:true}
  *  POST /api/auth/register    {email,code,password} -> {token,user}
  *  POST /api/auth/login       {email,password} -> {token,user}
+ *  POST /api/auth/change-password {current_password,new_password} -> {ok:true}
+ *  POST /api/auth/change-email {new_email,code} -> {id,email,role,created_at}
  *  GET  /api/auth/me          -> {id,email,role,created_at}
+ *  GET  /api/settings/system  -> system settings + public_url (when enabled)
+ *  PUT  /api/settings/system  (admin) -> updated system settings
+ *  POST /api/settings/system/public/regenerate (admin) -> new public_url
+ *  GET  /api/public/{token}/hosts -> public host rows (no login; status + basics only)
+ *  GET  /public/{token}       -> this same page in public mode (no login, read-only)
  * NOTE: there is no GET /api/overview in app.py — the overview uses GET /api/hosts.
  * The detail page has no process-history endpoint; the process table
  * renders the latest batch snapshot only.
@@ -59,7 +67,11 @@
   "use strict";
   var t = function (k) { return window.I18N.t(k); };
   var TOKEN_KEY = "argus_token";
-  var ALERT_KEY = "argus_alert_settings";
+  // Public mode: the page was opened at /public/<token> (no login).
+  // Only status + basic metrics are shown, read-only: no detail page,
+  // no expand layer, no management buttons.
+  var publicMode = false;
+  var publicToken = "";
   // Fetch interval, in ms. Follows the centre's sample interval
   // (GET /api/hosts returns it); defaults to the 10 s sample interval.
   var pollMs = 10000;
@@ -145,7 +157,8 @@
       var el = $("#view-" + v);
       if (el) el.style.display = v === view ? "" : "none";
     });
-    $("#topbar").style.display = view === "login" ? "none" : "";
+    // Public mode has no login and no topbar (no nav / logout).
+    $("#topbar").style.display = (view === "login" || publicMode) ? "none" : "";
     var page = document.querySelector(".page");
     // Detail charts use the wider 1440px layout (§16); the overview
     // cards use 1320px; other views stay 1080px.
@@ -153,7 +166,11 @@
     if (page) page.classList.toggle("overview-page", view === "overview");
     currentView = view;
     stopPoll(); stopDisplay();
-    if (view === "overview") { loadOverview(); restartPoll(loadOverview); startDisplay(); }
+    if (view === "overview") {
+      if (publicMode) { loadPublic(); restartPoll(loadPublic); }
+      else { loadOverview(); restartPoll(loadOverview); }
+      startDisplay();
+    }
     if (view === "detail" && currentDetailId) { loadDetail(); restartPoll(loadDetail); }
     // Detail never starts the 1 s display timer: its history curves
     // are static and only change when a new report batch arrives.
@@ -173,8 +190,15 @@
   }
   function go(hash) { location.hash = hash; }
   function route() {
-    var h = (location.hash || "#/overview").replace(/^#\/?/, "");
+    // Public page: /public/<token> opens the overview read-only,
+    // without login. The hash is ignored there.
+    var pm = window.location.pathname.match(/^\/public\/([A-Za-z0-9_-]+)$/);
+    if (pm) {
+      publicMode = true; publicToken = pm[1];
+      show("overview"); return;
+    }
     if (!token()) { show("login"); return; }
+    var h = (location.hash || "#/overview").replace(/^#\/?/, "");
     if (h === "login") { show("login"); return; }
     if (h === "settings") { show("settings"); return; }
     if (h.indexOf("hosts/") === 0) {
@@ -329,6 +353,20 @@
       if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
     });
   }
+  // Public overview: same cards, read-only, no login. Rows carry no
+  // points, so the cards show the latest values and the 1 s tick
+  // leaves them alone (syncPlayback paints scalars when points are
+  // empty). A dead link shows one plain error, never a login form.
+  function loadPublic() {
+    api("/api/public/" + encodeURIComponent(publicToken) + "/hosts").then(function (data) {
+      renderOverview(data.hosts || [], false);
+      syncPlayback(data.hosts || []);
+    }).catch(function () {
+      stopPoll();
+      var c = $("#hosts-grid");
+      if (c) c.innerHTML = '<div class="card empty">' + esc(t("public_invalid")) + "</div>";
+    });
+  }
   // Network rate text for the card footer: "↓ 12.4 ↑ 2.1 Mbps", or
   // N/A when nothing was reported. The unit lives inside the text so
   // the 1 s tick can replace the whole span without leaving a stray
@@ -456,7 +494,7 @@
         '<b class="hc-name" title="' + esc(h.name) + '">' + esc(h.name) + "</b>" +
         (spec ? '<div class="hc-spec">' + spec + "</div>" : "") +
         "</div>" + badge +
-        (deletedView ? "" :
+        (deletedView || publicMode ? "" :
           '<button class="expand-btn" data-act="expand" aria-expanded="' + (expanded ? "true" : "false") +
           '" aria-label="' + esc(t("expand_extra")) + '">⌄</button>') +
         "</div>" +
@@ -479,12 +517,15 @@
         '<span class="hf-item">Agent <span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' +
         esc(fmtRel(h.last_report_at)) + "</span></span>" +
         "</div>" +
-        (deletedView ? "" :
+        // Public mode: no expand layer (it holds reissue / delete),
+        // so there is nothing to expand into.
+        (deletedView || publicMode ? "" :
           '<div class="hc-extra' + (expanded ? " open" : "") + '">' + extraRowHTML(h) + "</div>") +
         "</article>";
     }).join("");
     $all(".host-card", grid).forEach(function (el) {
       el.addEventListener("click", function (e) {
+        if (publicMode) return; // public page is read-only: no detail page
         if (e.target.closest("button") || e.target.closest("[data-copy]")) return; // expand / IP copy handle themselves
         if (showDeleted) return; // deleted hosts have no detail page
         go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id")));
@@ -771,10 +812,13 @@
   // SVG history chart: one polyline per line, nulls break the line
   // (a missing stretch is a gap, never bridged), light area fill under
   // each line. The Y axis auto-scales to the data: top = nice ceiling
-  // of the 99th percentile with headroom, so a single spike (one 95%
-  // CPU sample among 0–5% values) is clamped at the top edge instead
-  // of squashing the rest flat — the true max stays in the stats table
-  // below. A leading stretch with no data at all is shaded and
+  // of the 99th percentile with headroom. A spike only slightly above
+  // that top gets its head shown (the axis is raised to fit it, up to
+  // 2x the p99 top) instead of being flattened at the top edge; only
+  // an extreme outlier (>2x) stays clamped, and then its true value
+  // is labelled at the peak — the stats table under the chart was
+  // removed, so the label is the only place the true max is visible.
+  // A leading stretch with no data at all is shaded and
   // labelled, never silently empty.
   // Sizing (axis text must never stretch): the SVG is drawn with a
   // viewBox matching the container's real pixel size (measured after
@@ -844,12 +888,23 @@
       var s = vals.slice().sort(function (a, b) { return a - b; });
       var p99 = s[Math.min(s.length - 1, Math.floor(0.99 * (s.length - 1)))];
       var mx = s[s.length - 1];
-      var top = niceCeil(Math.max(p99 * 1.15, mx * 0.05));
-      if (isPct) top = Math.min(100, Math.max(5, top));
-      return top;
+      function clampTop(t) { return isPct ? Math.min(100, Math.max(5, t)) : t; }
+      var base = clampTop(niceCeil(Math.max(p99 * 1.15, mx * 0.05)));
+      var top = base, clipped = false;
+      if (mx > base) {
+        // Peak just above the p99 top: raise the axis so the head is
+        // fully visible (niceCeil of max, with headroom). Only an
+        // extreme outlier (>2x the p99 top) keeps the p99 top, and
+        // its true value is labelled at the peak instead.
+        if (mx <= 2 * base) top = clampTop(niceCeil(mx * 1.15));
+        else clipped = true;
+      }
+      return { top: top, max: mx, clipped: clipped };
     }
-    var topL = axisTop(leftVals, pct);
-    var topR = rightVals.length ? axisTop(rightVals, false) : 0;
+    var topLInfo = axisTop(leftVals, pct);
+    var topL = topLInfo.top;
+    var topRInfo = rightVals.length ? axisTop(rightVals, false) : { top: 0, max: 0, clipped: false };
+    var topR = topRInfo.top;
     var hasRight = rightVals.length > 0;
     var leftFmt = rightOnly ? (rightFmt || fmtVal) : fmtVal;
     function tickLabels(top, fmt) {
@@ -931,6 +986,25 @@
       flush();
     });
     out += fills + strokes;
+    // Clipped extreme peaks: label the true max just below the top
+    // edge so a flattened spike does not read as "max == axis top".
+    // data-key matches the line, so a legend toggle hides the label
+    // with its line. The value is the max of the drawn (thinned)
+    // points, consistent with the axis itself.
+    function peakLabel(info, axisLines, fmt) {
+      if (!info.clipped) return "";
+      var best = null;
+      axisLines.forEach(function (ln) {
+        pts.forEach(function (p) {
+          if (p[ln.key] != null && (best == null || p[ln.key] > best.v)) best = { v: p[ln.key], ts: p.ts, ln: ln };
+        });
+      });
+      if (!best) return "";
+      var x = Math.max(pl + 26, Math.min(vw - pr - 26, X(best.ts)));
+      return '<text class="chart-peak" data-key="' + best.ln.key + '" x="' + x.toFixed(1) + '" y="' + (CHART_PT + 13) + '" text-anchor="middle" font-size="11" font-weight="600" fill="' + best.ln.color + '">' + esc(fmt(best.v)) + "</text>";
+    }
+    out += peakLabel(topLInfo, leftLines, leftFmt);
+    if (hasRight) out += peakLabel(topRInfo, rightLines, rightFmt || fmtVal);
     out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (vh - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
     return out;
   }
@@ -1619,29 +1693,75 @@
   }
 
   /* ---------- settings ---------- */
-  function defaultAlertSettings() {
-    return { debounce_min: 3, dedup_min: 30, rate_per_min: 10, rate_per_hour: 100 };
+  // Settings page, three groups: servers / system / account.
+  // Alert frequency, alert conditions, monitoring toggles and the
+  // mail frequency now live in the backend (GET/PUT
+  // /api/settings/system); the old localStorage copy is gone — a
+  // browser that still has it simply ignores it.
+  function renderSettingsHosts(hosts) {
+    var box = $("#settings-host-list");
+    if (!box) return;
+    if (!hosts.length) {
+      box.innerHTML = '<p class="na">' + esc(t("settings_servers_empty")) + "</p>";
+      return;
+    }
+    box.innerHTML = hosts.map(function (h) {
+      var spec = specText(h);
+      return '<div class="host-row" data-id="' + esc(h.agent_id) + '">' +
+        '<span class="hr-name">' + esc(h.name) + "</span>" +
+        statusBadge(h.status) +
+        (spec ? '<span class="hr-meta">' + spec + "</span>" : "") +
+        '<span class="hr-spacer"></span>' +
+        '<span class="hr-actions">' +
+        '<button class="btn btn-secondary btn-xs" data-act="rename">' + esc(t("rename")) + "</button>" +
+        '<button class="btn btn-secondary btn-xs" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
+        '<button class="btn btn-danger btn-xs" data-act="delete">' + esc(t("delete_host")) + "</button>" +
+        "</span></div>";
+    }).join("");
+    $all(".host-row", box).forEach(function (row) {
+      var id = row.getAttribute("data-id");
+      var nameEl = row.querySelector(".hr-name");
+      $all("[data-act]", row).forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var act = btn.getAttribute("data-act");
+          if (act === "rename") openRenameModal(id, nameEl ? nameEl.textContent : "");
+          else if (act === "reissue") openReissueModal(id);
+          else openDeleteModal(id, nameEl ? nameEl.textContent : "");
+        });
+      });
+    });
   }
-  function loadAlertSettings() {
-    try {
-      var s = JSON.parse(localStorage.getItem(ALERT_KEY) || "{}");
-      var d = defaultAlertSettings();
-      return {
-        debounce_min: Number(s.debounce_min) || d.debounce_min,
-        dedup_min: Number(s.dedup_min) || d.dedup_min,
-        rate_per_min: Number(s.rate_per_min) || d.rate_per_min,
-        rate_per_hour: Number(s.rate_per_hour) || d.rate_per_hour
-      };
-    } catch (e) { return defaultAlertSettings(); }
+  function fillSystemSettings(s) {
+    $("#set-mail-freq").value = s.mail_freq_min;
+    $("#set-debounce").value = s.alert_debounce_min;
+    $("#set-dedup").value = s.alert_dedup_min;
+    $("#set-rate-min").value = s.alert_rate_per_min;
+    $("#set-rate-hour").value = s.alert_rate_per_hour;
+    $("#set-cpu-warn").value = s.alert_cpu_warn;
+    $("#set-cpu-crit").value = s.alert_cpu_crit;
+    $("#set-mem-warn").value = s.alert_mem_warn;
+    $("#set-mem-crit").value = s.alert_mem_crit;
+    $("#set-disk-warn").value = s.alert_disk_warn;
+    $("#set-disk-crit").value = s.alert_disk_crit;
+    $("#mon-cpu").checked = !!s.monitor_cpu;
+    $("#mon-mem").checked = !!s.monitor_mem;
+    $("#mon-disk").checked = !!s.monitor_disk;
+    $("#mon-net").checked = !!s.monitor_net;
+    $("#mon-load").checked = !!s.monitor_load;
+    $("#mon-processes").checked = !!s.monitor_processes;
+    var on = !!s.public_enabled;
+    $("#public-toggle").checked = on;
+    $("#public-link-wrap").style.display = on && s.public_url ? "" : "none";
+    $("#public-off-hint").style.display = on ? "none" : "";
+    if (s.public_url) $("#public-link").textContent = s.public_url;
   }
   function renderSettings() {
-    var s = loadAlertSettings();
-    $("#set-debounce").value = s.debounce_min;
-    $("#set-dedup").value = s.dedup_min;
-    $("#set-rate-min").value = s.rate_per_min;
-    $("#set-rate-hour").value = s.rate_per_hour;
     var sd = $("#btn-show-deleted-settings");
     if (sd) sd.textContent = t(showDeleted ? "hide_deleted" : "show_deleted");
+    api("/api/hosts").then(function (data) {
+      renderSettingsHosts(data.hosts || []);
+    }).catch(function () { /* list stays empty */ });
+    api("/api/settings/system").then(fillSystemSettings).catch(function () { /* keep defaults */ });
     api("/api/settings/intervals").then(function (iv) {
       $("#set-sample").value = iv.sample_interval_sec;
       $("#set-report").value = iv.report_interval_sec;
@@ -1652,18 +1772,46 @@
     api("/api/auth/me").then(function (me) {
       $("#me-email").textContent = me.email || "";
       $("#set-account").textContent = (me.email || "") + " · " + t("role") + ": " + (me.role || "");
-      // Intervals are admin-only to write: non-admins still see the
-      // current values, but the inputs are greyed out and unchangeable
-      // (the backend also rejects their PUT with 403).
+      // System settings are admin-only to write: non-admins still see
+      // the current values, but the controls are greyed out (the
+      // backend also rejects their PUT with 403).
       if (me.role !== "admin") {
+        $all("#view-settings [data-admin-only] input, #view-settings [data-admin-only] select, #view-settings [data-admin-only] button").forEach(function (el) { el.disabled = true; });
+        var note = $("#sys-admin-note");
+        if (note) note.style.display = "";
         $("#set-sample").disabled = true;
         $("#set-report").disabled = true;
         var submit = $("#form-intervals button[type='submit']");
         if (submit) submit.disabled = true;
-        var note = $("#intervals-note");
-        if (note) note.style.display = "";
+        var inote = $("#intervals-note");
+        if (inote) inote.style.display = "";
       }
     }).catch(function () { /* keep topbar email */ });
+  }
+  /* Rename: small modal with one input; 1-64 chars, enforced by the
+     backend too. */
+  function openRenameModal(agentId, name) {
+    var back = document.createElement("div");
+    back.className = "modal-backdrop";
+    back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("rename_title")) + "</h2>" +
+      '<div class="field"><label>' + esc(t("rename_name")) + '</label><input id="rn-name" maxlength="64" value="' + esc(name) + '"></div>' +
+      '<div class="err" id="rn-err"></div>' +
+      '<div class="modal-actions"><button class="btn btn-secondary" id="rn-cancel">' + esc(t("cancel")) + '</button>' +
+      '<button class="btn btn-primary" id="rn-ok">' + esc(t("save")) + "</button></div></div>";
+    document.body.appendChild(back);
+    function close() { back.remove(); }
+    $("#rn-cancel", back).addEventListener("click", close);
+    back.addEventListener("click", function (e) { if (e.target === back) close(); });
+    $("#rn-ok", back).addEventListener("click", function () {
+      var btn = $("#rn-ok", back); btn.disabled = true;
+      var v = $("#rn-name", back).value.trim();
+      api("/api/hosts/" + encodeURIComponent(agentId), { method: "PUT", body: { name: v } })
+        .then(function () { close(); toast(t("rename_ok")); renderSettings(); })
+        .catch(function (e) { btn.disabled = false; $("#rn-err", back).textContent = e.message; });
+    });
+  }
+  function putSystem(body) {
+    return api("/api/settings/system", { method: "PUT", body: body });
   }
   function bindSettings() {
     // Add-server lives here now (moved off the overview header): the
@@ -1682,15 +1830,58 @@
         renderSettings();
       });
     });
+    // Public status page: toggle, copy link, regenerate.
+    $("#public-toggle").addEventListener("change", function () {
+      putSystem({ public_enabled: $("#public-toggle").checked })
+        .then(function (s) { fillSystemSettings(s); toast(t("saved")); })
+        .catch(function (e) { toast(e.message); renderSettings(); });
+    });
+    $("#btn-copy-public").addEventListener("click", function () {
+      copyText($("#public-link").textContent).then(function () { toast(t("copied")); })
+        .catch(function () { toast(t("copy_failed")); });
+    });
+    $("#btn-regen-public").addEventListener("click", function () {
+      api("/api/settings/system/public/regenerate", { method: "POST", body: {} })
+        .then(function (s) { fillSystemSettings(s); toast(t("saved")); })
+        .catch(function (e) { toast(e.message); });
+    });
+    // Notification mail + alert frequency (backend-stored now).
     $("#form-alerts").addEventListener("submit", function (ev) {
       ev.preventDefault();
-      localStorage.setItem(ALERT_KEY, JSON.stringify({
-        debounce_min: Number($("#set-debounce").value) || 3,
-        dedup_min: Number($("#set-dedup").value) || 30,
-        rate_per_min: Number($("#set-rate-min").value) || 10,
-        rate_per_hour: Number($("#set-rate-hour").value) || 100
-      }));
-      toast(t("saved"));
+      putSystem({
+        mail_freq_min: Number($("#set-mail-freq").value) || 30,
+        alert_debounce_min: Number($("#set-debounce").value) || 0,
+        alert_dedup_min: Number($("#set-dedup").value) || 0,
+        alert_rate_per_min: Number($("#set-rate-min").value) || 10,
+        alert_rate_per_hour: Number($("#set-rate-hour").value) || 100
+      }).then(function (s) { fillSystemSettings(s); toast(t("saved")); })
+        .catch(function (e) { toast(e.message); });
+    });
+    // Alert conditions (config storage only; no evaluation engine yet).
+    $("#form-alert-conditions").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      putSystem({
+        alert_cpu_warn: Number($("#set-cpu-warn").value),
+        alert_cpu_crit: Number($("#set-cpu-crit").value),
+        alert_mem_warn: Number($("#set-mem-warn").value),
+        alert_mem_crit: Number($("#set-mem-crit").value),
+        alert_disk_warn: Number($("#set-disk-warn").value),
+        alert_disk_crit: Number($("#set-disk-crit").value)
+      }).then(function (s) { fillSystemSettings(s); toast(t("saved")); })
+        .catch(function (e) { toast(e.message); });
+    });
+    // Monitoring content (config storage only; Agent toggles not yet).
+    $("#form-monitor").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      putSystem({
+        monitor_cpu: $("#mon-cpu").checked,
+        monitor_mem: $("#mon-mem").checked,
+        monitor_disk: $("#mon-disk").checked,
+        monitor_net: $("#mon-net").checked,
+        monitor_load: $("#mon-load").checked,
+        monitor_processes: $("#mon-processes").checked
+      }).then(function (s) { fillSystemSettings(s); toast(t("saved")); })
+        .catch(function (e) { toast(e.message); });
     });
     $("#form-intervals").addEventListener("submit", function (ev) {
       ev.preventDefault();
@@ -1703,6 +1894,51 @@
         toast(t("saved"));
       }).catch(function (e) { toast(e.message); });
     });
+    // Account: change password.
+    $("#form-change-password").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var errEl = $("#pw-err"); errEl.textContent = "";
+      var cur = $("#set-pw-current").value;
+      var nw = $("#set-pw-new").value;
+      if (nw !== $("#set-pw-confirm").value) { errEl.textContent = t("password_mismatch"); return; }
+      api("/api/auth/change-password", { method: "POST", body: {
+        current_password: cur, new_password: nw
+      } }).then(function () {
+        $("#set-pw-current").value = ""; $("#set-pw-new").value = ""; $("#set-pw-confirm").value = "";
+        toast(t("password_changed"));
+      }).catch(function (e) { errEl.textContent = e.message; });
+    });
+    // Account: change email (code goes to the NEW address).
+    var emailCd = 0, emailCdTimer = null;
+    function tickChangeCodeBtn() {
+      var b = $("#btn-send-change-code");
+      if (emailCd <= 0) { b.disabled = false; b.textContent = t("send_code"); return; }
+      b.disabled = true; b.textContent = t("send_code_wait").replace("{n}", emailCd);
+      emailCd -= 1;
+      emailCdTimer = setTimeout(tickChangeCodeBtn, 1000);
+    }
+    $("#btn-send-change-code").addEventListener("click", function () {
+      var email = $("#set-email-new").value.trim();
+      if (!email) { $("#email-err").textContent = t("new_email"); return; }
+      $("#email-err").textContent = "";
+      api("/api/auth/send-code", { method: "POST", body: { email: email, purpose: "change-email" } })
+        .then(function () { toast(t("code_sent")); emailCd = 60; tickChangeCodeBtn(); })
+        .catch(function (e) { $("#email-err").textContent = e.message; });
+    });
+    $("#form-change-email").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      var errEl = $("#email-err"); errEl.textContent = "";
+      api("/api/auth/change-email", { method: "POST", body: {
+        new_email: $("#set-email-new").value.trim(),
+        code: $("#set-email-code").value.trim()
+      } }).then(function (me) {
+        $("#me-email").textContent = me.email || "";
+        $("#set-account").textContent = (me.email || "") + " · " + t("role") + ": " + (me.role || "");
+        $("#set-email-new").value = ""; $("#set-email-code").value = "";
+        toast(t("email_changed"));
+      }).catch(function (e) { errEl.textContent = e.message; });
+    });
+    if (emailCdTimer) clearTimeout(emailCdTimer);
   }
 
   /* ---------- init ---------- */

@@ -68,6 +68,19 @@ a { color: var(--primary-text); }
   background: var(--card); border: 1px solid var(--border);
   border-radius: var(--radius); padding: 12px; margin-bottom: 12px;
 }
+/* 设置页分组标题（服务器管理 / 系统设置 / 账户管理） */
+.set-group { font-size: 14px; color: var(--muted); margin: 20px 0 8px; }
+.set-group:first-of-type { margin-top: 0; }
+/* 设置页服务器列表行：名字 + 状态 + 操作，手机上换行不重叠 */
+.host-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 0; border-top: 1px solid var(--border); }
+.host-row:first-child { border-top: 0; padding-top: 0; }
+.host-row .hr-name { font-weight: 600; overflow-wrap: anywhere; }
+.host-row .hr-meta { color: var(--muted); font-size: 12px; }
+.host-row .hr-spacer { flex: 1; }
+.host-row .hr-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+/* 复选框行：框与文字同一行 */
+.field label.check { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.field label.check input { width: auto; margin: 0; }
 .grid { display: grid; gap: 12px; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
 .row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

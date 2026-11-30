@@ -1,6 +1,6 @@
 """Pydantic contracts for registration, report and overview."""
 from datetime import datetime
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class HostCreate(BaseModel):
@@ -99,6 +99,69 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str = Field(min_length=1, max_length=128)
+
+
+class HostRename(BaseModel):
+    name: str = Field(min_length=1, max_length=64)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class ChangeEmailRequest(BaseModel):
+    new_email: str
+    code: str = Field(min_length=6, max_length=6)
+
+
+class SystemSettings(BaseModel):
+    """Tenant system settings (GET response). public_url is present
+    only while the public page is enabled; the token itself is never
+    returned."""
+    mail_freq_min: int = 30
+    alert_debounce_min: int = 3
+    alert_dedup_min: int = 30
+    alert_rate_per_min: int = 10
+    alert_rate_per_hour: int = 100
+    alert_cpu_warn: float = 80
+    alert_cpu_crit: float = 95
+    alert_mem_warn: float = 80
+    alert_mem_crit: float = 95
+    alert_disk_warn: float = 80
+    alert_disk_crit: float = 95
+    monitor_cpu: bool = True
+    monitor_mem: bool = True
+    monitor_disk: bool = True
+    monitor_net: bool = True
+    monitor_load: bool = True
+    monitor_processes: bool = True
+    public_enabled: bool = False
+    public_url: str | None = None
+
+
+class SystemSettingsUpdate(BaseModel):
+    """Partial update: only the fields present are changed.
+    Unknown keys are rejected, never silently stored."""
+    model_config = ConfigDict(extra="forbid")
+    mail_freq_min: int | None = None
+    alert_debounce_min: int | None = None
+    alert_dedup_min: int | None = None
+    alert_rate_per_min: int | None = None
+    alert_rate_per_hour: int | None = None
+    alert_cpu_warn: float | None = None
+    alert_cpu_crit: float | None = None
+    alert_mem_warn: float | None = None
+    alert_mem_crit: float | None = None
+    alert_disk_warn: float | None = None
+    alert_disk_crit: float | None = None
+    monitor_cpu: bool | None = None
+    monitor_mem: bool | None = None
+    monitor_disk: bool | None = None
+    monitor_net: bool | None = None
+    monitor_load: bool | None = None
+    monitor_processes: bool | None = None
+    public_enabled: bool | None = None
 
 
 class IntervalSettings(BaseModel):

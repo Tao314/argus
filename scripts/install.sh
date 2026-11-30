@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Argus Agent 一键安装（Linux，systemd）。
+# Argus Agent 一键安装（Linux；有 systemd 走服务，无 systemd 走 nohup + crontab @reboot 兜底）。
 # 中心地址不写死、不内置默认域名：必须用 --centre <中心地址> 传进来，
 # 或环境变量 ARGUS_CENTRE_URL。每个部署者从自己后台复制的安装命令里
 # 就带自己的地址。
@@ -12,6 +12,8 @@
 #   ARGUS_AGENT_BINARY=/path/to/argus-agent   # 用本地二进制，跳过下载
 #   ARGUS_AGENT_SHA256=<sha256>               # 本地二进制的校验值（可选）
 #   ARGUS_VERSION=0.1.1                       # 覆盖发版版本
+#   ARGUS_INSTALL_DIR / ARGUS_CONFIG_DIR / ARGUS_DATA_DIR / ARGUS_SYSTEMD_DIR
+#                                             # 覆盖安装/配置/数据/systemd 目录（测试用，默认即生产路径）
 set -euo pipefail
 
 VERSION="${ARGUS_VERSION:-0.1.1}"
@@ -54,9 +56,9 @@ case "$ARCH" in
 esac
 [ "$(uname -s)" = "Linux" ] || { echo "错误：install.sh 只支持 Linux。" >&2; exit 1; }
 
-INSTALL_DIR="/usr/local/bin"
-CONFIG_DIR="/etc/argus-agent"
-DATA_DIR="/var/lib/argus-agent"
+INSTALL_DIR="${ARGUS_INSTALL_DIR:-/usr/local/bin}"
+CONFIG_DIR="${ARGUS_CONFIG_DIR:-/etc/argus-agent}"
+DATA_DIR="${ARGUS_DATA_DIR:-/var/lib/argus-agent}"
 BIN="$INSTALL_DIR/argus-agent"
 TMPBIN="$(mktemp)"
 trap 'rm -f "$TMPBIN" "$TMPBIN.sha256"' EXIT
@@ -102,7 +104,14 @@ cat > "$CONFIG_DIR/config.json" <<EOF
 EOF
 chmod 0600 "$CONFIG_DIR/config.json"
 
-cat > /etc/systemd/system/argus-agent.service <<EOF
+SYSTEMD_DIR="${ARGUS_SYSTEMD_DIR:-/etc/systemd/system}"
+HAS_SYSTEMD=0
+if command -v systemctl >/dev/null 2>&1 && [ -d "$SYSTEMD_DIR" ]; then
+    HAS_SYSTEMD=1
+fi
+
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    cat > "$SYSTEMD_DIR/argus-agent.service" <<EOF
 [Unit]
 Description=Argus Agent
 After=network-online.target
@@ -121,8 +130,50 @@ User=root
 WantedBy=multi-user.target
 EOF
 
-systemctl daemon-reload
-systemctl enable --now argus-agent.service
+    systemctl daemon-reload
+    systemctl enable --now argus-agent.service
+else
+    # 无 systemd（Alpine 容器、OpenWrt 等最小化系统）兜底：
+    # 不写 $SYSTEMD_DIR、不调 systemctl；二进制与配置照常装，
+    # 用 nohup 后台启动，并尽量用 crontab @reboot 实现重启自启。
+    echo "提示：未检测到 systemd，走无 systemd 兜底安装。"
+    START_SCRIPT="$INSTALL_DIR/argus-agent-start.sh"
+    LOG_FILE="$DATA_DIR/argus-agent.log"
+    cat > "$START_SCRIPT" <<EOF
+#!/bin/sh
+# Argus Agent 启动脚本（无 systemd 的系统用；systemd 系统请用服务）。
+exec $BIN -config $CONFIG_DIR/config.json
+EOF
+    chmod +x "$START_SCRIPT"
+    nohup "$START_SCRIPT" >>"$LOG_FILE" 2>&1 &
+    AGENT_PID=$!
+    echo "Agent 已后台启动（PID $AGENT_PID），日志：$LOG_FILE。"
+    echo "提示：本机无 systemd，无法通过 systemd 开机自启；下面尝试用 crontab @reboot 实现重启自启。"
+    if command -v crontab >/dev/null 2>&1; then
+        if crontab -l 2>/dev/null | grep -Fq "$START_SCRIPT"; then
+            echo "crontab 中已有 @reboot 启动项，不重复添加；重启后将自动启动 Agent。"
+        else
+            (crontab -l 2>/dev/null; echo "@reboot $START_SCRIPT") | crontab -
+            echo "已添加 crontab @reboot：重启后将自动启动 Agent。"
+        fi
+        # @reboot 只在 crond 运行时才生效；容器里 crond 默认不运行，
+        # 未运行就直接拉起来。检测用 BusyBox ps 能认的写法（ps -p 不可用）。
+        if ps 2>/dev/null | grep -q "[c]rond"; then
+            : # crond 在运行，@reboot 会生效
+        elif command -v crond >/dev/null 2>&1; then
+            if crond 2>/dev/null; then
+                echo "提示：crond 未在运行，已自动启动 crond（@reboot 依赖它）。"
+            else
+                echo "警告：自动启动 crond 失败，@reboot 可能不会生效，请手动启动 crond。" >&2
+            fi
+            echo "注意：重启后 crond 也要跟着起来，否则 @reboot 不会执行；容器里请把 crond 加到容器启动入口里。"
+        else
+            echo "提示：本机没有 crond，@reboot 不会生效；重启后请手动运行 $START_SCRIPT（或将其加入 rc.local）。"
+        fi
+    else
+        echo "提示：本机没有 crontab，无法设置开机自启；重启后请手动运行 $START_SCRIPT（或将其加入 rc.local）。"
+    fi
+fi
 
 echo "验证一次上报成功（最多等 120 秒）..."
 for _ in $(seq 1 24); do
@@ -133,9 +184,19 @@ for _ in $(seq 1 24); do
             exit 0
         fi
     fi
-    if ! systemctl is-active --quiet argus-agent.service; then
-        echo "错误：argus-agent 服务未运行，查看日志：journalctl -u argus-agent -n 50" >&2; exit 1
+    if [ "$HAS_SYSTEMD" -eq 1 ]; then
+        if ! systemctl is-active --quiet argus-agent.service; then
+            echo "错误：argus-agent 服务未运行，查看日志：journalctl -u argus-agent -n 50" >&2; exit 1
+        fi
+    else
+        if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+            echo "错误：argus-agent 进程已退出，查看日志：$LOG_FILE" >&2; exit 1
+        fi
     fi
 done
-echo "警告：120 秒内未在中心端看到上报，请检查：journalctl -u argus-agent -n 50；中心地址 $CENTRE 是否可达。" >&2
+if [ "$HAS_SYSTEMD" -eq 1 ]; then
+    echo "警告：120 秒内未在中心端看到上报，请检查：journalctl -u argus-agent -n 50；中心地址 $CENTRE 是否可达。" >&2
+else
+    echo "警告：120 秒内未在中心端看到上报，请检查日志 $LOG_FILE；中心地址 $CENTRE 是否可达。" >&2
+fi
 exit 1

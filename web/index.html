@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Argus 百眼</title>
-<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header class="topbar" id="topbar" style="display:none">
@@ -28,7 +28,7 @@
         <div class="auth-tabs">
           <span class="selector">
             <button id="tab-login" class="active" data-i18n="login_submit">登录</button>
-            <button id="tab-register" data-i18n="register_title">注册首位管理员</button>
+            <button id="tab-register" data-i18n="register_title">注册</button>
           </span>
         </div>
         <form id="form-login">
@@ -42,7 +42,7 @@
           </div>
           <div class="err" id="auth-err"></div>
           <button class="btn btn-primary" id="btn-login" type="submit" style="width:100%" data-i18n="login_submit">登录</button>
-          <p class="muted" style="margin-top:12px"><a href="#" id="link-register" onclick="document.getElementById('tab-register').click();return false;" data-i18n="to_register">还没有账号？去注册首位管理员</a></p>
+          <p class="muted" style="margin-top:12px"><a href="#" id="link-register" onclick="document.getElementById('tab-register').click();return false;" data-i18n="to_register">还没有账号？去注册</a></p>
         </form>
         <form id="form-register" style="display:none">
           <p class="muted" data-i18n="register_sub">系统启用时，第一个注册的用户默认为管理员。</p>
@@ -112,9 +112,16 @@
     <div id="detail-body"></div>
   </section>
 
-  <!-- 设置 -->
+  <!-- 设置：三组——服务器管理 / 系统设置 / 账户管理 -->
   <section id="view-settings" style="display:none">
     <div class="page-head"><h1 data-i18n="settings_title">设置</h1></div>
+
+    <h2 class="set-group" data-i18n="settings_group_servers">服务器管理</h2>
+    <div class="card">
+      <h2 data-i18n="settings_servers">服务器列表</h2>
+      <p class="na" data-i18n="settings_servers_hint">管理已接入的机器：改名、重新获取安装命令、删除。</p>
+      <div id="settings-host-list"></div>
+    </div>
     <div class="card">
       <h2 data-i18n="add_server">添加服务器</h2>
       <p class="na" data-i18n="settings_add_server_hint">填写名称后生成安装命令，在目标机器上执行即可完成添加。</p>
@@ -125,6 +132,9 @@
       <p class="na" data-i18n="settings_deleted_hint">查看已删除的机器，或切换回正常视图。</p>
       <button class="btn btn-secondary" id="btn-show-deleted-settings" data-i18n="show_deleted">显示已删除</button>
     </div>
+
+    <h2 class="set-group" data-i18n="settings_group_system">系统设置</h2>
+    <p class="na" id="sys-admin-note" style="display:none" data-i18n="intervals_admin_only">仅管理员可修改。</p>
     <div class="card">
       <h2 data-i18n="settings_lang">语言</h2>
       <span class="selector" id="lang-sel">
@@ -132,30 +142,30 @@
         <button data-lang="en">English</button>
       </span>
     </div>
-    <div class="card">
-      <h2 data-i18n="settings_account">账号</h2>
-      <p id="set-account" class="muted">—</p>
-    </div>
-    <div class="card">
-      <h2 data-i18n="settings_intervals">采样与上报间隔</h2>
-      <p class="na" data-i18n="intervals_hint">采样 2–60 秒，上报 30–300 秒，且上报间隔必须是采样间隔的整数倍；改完后 Agent 下次上报时自动应用，重启后仍生效。</p>
-      <p class="na" id="intervals-note" style="display:none" data-i18n="intervals_admin_only">仅管理员可修改。</p>
-      <form id="form-intervals">
+    <div class="card" data-admin-only>
+      <h2 data-i18n="settings_public">公开状态页</h2>
+      <div class="field">
+        <label class="check"><input type="checkbox" id="public-toggle"> <span data-i18n="public_enable">公开我的监控清单</span></label>
+      </div>
+      <p class="na" data-i18n="public_hint">打开后，任何人用下面的链接都能查看你的机器状态，无需登录；只显示状态与基础指标，不含进程、日志与操作入口。关闭后链接立即失效。</p>
+      <div id="public-link-wrap" style="display:none">
         <div class="field">
-          <label for="set-sample" data-i18n="intervals_sample">采样间隔（秒）</label>
-          <input id="set-sample" type="number" min="2" max="60" step="1" value="10">
+          <label data-i18n="public_link">公开链接</label>
+          <div class="cmd-box mono" id="public-link"></div>
         </div>
-        <div class="field">
-          <label for="set-report" data-i18n="intervals_report">上报间隔（秒）</label>
-          <input id="set-report" type="number" min="30" max="300" step="1" value="120">
-        </div>
-        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
-      </form>
+        <button class="btn btn-secondary" id="btn-copy-public" data-i18n="copy_link">复制链接</button>
+        <button class="btn btn-tertiary" id="btn-regen-public" data-i18n="regenerate_link">重新生成链接</button>
+      </div>
+      <p class="na" id="public-off-hint" data-i18n="public_off_hint">当前未公开，打开开关后生成公开链接。</p>
     </div>
-    <div class="card">
-      <h2 data-i18n="settings_alert">告警频率</h2>
-      <p class="na" data-i18n="alert_local_note">本地设置，后端接入中——当前只保存在本浏览器，尚未同步到后端，暂未实际生效。</p>
+    <div class="card" data-admin-only>
+      <h2 data-i18n="settings_mail">通知邮件与告警频率</h2>
+      <p class="na" data-i18n="settings_backend_note">已同步到后端保存；告警评估执行尚未接入，暂未实际生效。</p>
       <form id="form-alerts">
+        <div class="field">
+          <label for="set-mail-freq" data-i18n="mail_freq">通知邮件最短间隔（分钟）</label>
+          <input id="set-mail-freq" type="number" min="1" max="1440" step="1" value="30">
+        </div>
         <div class="field">
           <label for="set-debounce" data-i18n="alert_debounce">防抖持续时间（分钟）</label>
           <input id="set-debounce" type="number" min="0" step="1" value="3">
@@ -175,10 +185,115 @@
         <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
       </form>
     </div>
+    <div class="card" data-admin-only>
+      <h2 data-i18n="settings_alert_conditions">报警条件</h2>
+      <p class="na" data-i18n="alert_conditions_hint">达到上限触发严重告警，达到下限触发警告。只做配置存储，告警评估执行尚未接入，暂未实际生效。</p>
+      <form id="form-alert-conditions">
+        <div class="field">
+          <label for="set-cpu-warn" data-i18n="alert_cpu_warn">CPU 警告 ≥（%）</label>
+          <input id="set-cpu-warn" type="number" min="0" max="100" step="1" value="80">
+        </div>
+        <div class="field">
+          <label for="set-cpu-crit" data-i18n="alert_cpu_crit">CPU 严重 ≥（%）</label>
+          <input id="set-cpu-crit" type="number" min="0" max="100" step="1" value="95">
+        </div>
+        <div class="field">
+          <label for="set-mem-warn" data-i18n="alert_mem_warn">内存警告 ≥（%）</label>
+          <input id="set-mem-warn" type="number" min="0" max="100" step="1" value="80">
+        </div>
+        <div class="field">
+          <label for="set-mem-crit" data-i18n="alert_mem_crit">内存严重 ≥（%）</label>
+          <input id="set-mem-crit" type="number" min="0" max="100" step="1" value="95">
+        </div>
+        <div class="field">
+          <label for="set-disk-warn" data-i18n="alert_disk_warn">磁盘警告 ≥（%）</label>
+          <input id="set-disk-warn" type="number" min="0" max="100" step="1" value="80">
+        </div>
+        <div class="field">
+          <label for="set-disk-crit" data-i18n="alert_disk_crit">磁盘严重 ≥（%）</label>
+          <input id="set-disk-crit" type="number" min="0" max="100" step="1" value="95">
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+    <div class="card" data-admin-only>
+      <h2 data-i18n="settings_monitor">监控内容</h2>
+      <p class="na" data-i18n="monitor_hint">选择要监控的内容。只做配置存储，Agent 执行开关尚未接入，暂未实际生效。</p>
+      <form id="form-monitor">
+        <div class="field">
+          <label class="check"><input type="checkbox" id="mon-cpu" checked> <span data-i18n="monitor_cpu">CPU</span></label>
+          <label class="check"><input type="checkbox" id="mon-mem" checked> <span data-i18n="monitor_mem">内存</span></label>
+          <label class="check"><input type="checkbox" id="mon-disk" checked> <span data-i18n="monitor_disk">磁盘</span></label>
+          <label class="check"><input type="checkbox" id="mon-net" checked> <span data-i18n="monitor_net">网络</span></label>
+          <label class="check"><input type="checkbox" id="mon-load" checked> <span data-i18n="monitor_load">Load</span></label>
+          <label class="check"><input type="checkbox" id="mon-processes" checked> <span data-i18n="monitor_processes">进程</span></label>
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+    <div class="card" data-admin-only>
+      <h2 data-i18n="settings_intervals">采样与上报间隔</h2>
+      <p class="na" data-i18n="intervals_hint">采样 2–60 秒，上报 30–300 秒，且上报间隔必须是采样间隔的整数倍；改完后 Agent 下次上报时自动应用，重启后仍生效。</p>
+      <p class="na" id="intervals-note" style="display:none" data-i18n="intervals_admin_only">仅管理员可修改。</p>
+      <form id="form-intervals">
+        <div class="field">
+          <label for="set-sample" data-i18n="intervals_sample">采样间隔（秒）</label>
+          <input id="set-sample" type="number" min="2" max="60" step="1" value="10">
+        </div>
+        <div class="field">
+          <label for="set-report" data-i18n="intervals_report">上报间隔（秒）</label>
+          <input id="set-report" type="number" min="30" max="300" step="1" value="120">
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+
+    <h2 class="set-group" data-i18n="settings_group_account">账户管理</h2>
+    <div class="card">
+      <h2 data-i18n="settings_account">账号</h2>
+      <p id="set-account" class="muted">—</p>
+    </div>
+    <div class="card">
+      <h2 data-i18n="change_password">改密码</h2>
+      <form id="form-change-password">
+        <div class="field">
+          <label for="set-pw-current" data-i18n="current_password">当前密码</label>
+          <input id="set-pw-current" type="password" required autocomplete="current-password">
+        </div>
+        <div class="field">
+          <label for="set-pw-new" data-i18n="new_password">新密码（至少 8 位）</label>
+          <input id="set-pw-new" type="password" required minlength="8" autocomplete="new-password">
+        </div>
+        <div class="field">
+          <label for="set-pw-confirm" data-i18n="confirm_password">确认新密码</label>
+          <input id="set-pw-confirm" type="password" required minlength="8" autocomplete="new-password">
+        </div>
+        <div class="err" id="pw-err"></div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+    <div class="card">
+      <h2 data-i18n="change_email">改邮箱</h2>
+      <form id="form-change-email">
+        <div class="field">
+          <label for="set-email-new" data-i18n="new_email">新邮箱</label>
+          <input id="set-email-new" type="email" required autocomplete="email">
+        </div>
+        <div class="field">
+          <label for="set-email-code" data-i18n="register_code">验证码（6 位）</label>
+          <div class="code-row">
+            <div class="field"><input id="set-email-code" inputmode="numeric" maxlength="6" minlength="6" required autocomplete="one-time-code"></div>
+            <button class="btn btn-secondary" id="btn-send-change-code" type="button" data-i18n="send_code">发送验证码</button>
+          </div>
+        </div>
+        <div class="err" id="email-err"></div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
   </section>
 </main>
 
-<script src="i18n.js"></script>
-<script src="app.js"></script>
+<script src="/i18n.js"></script>
+<script src="/app.js"></script>
 </body>
 </html>
