@@ -11,10 +11,10 @@
 # 调试/测试可用环境变量：
 #   ARGUS_AGENT_BINARY=/path/to/argus-agent   # 用本地二进制，跳过下载
 #   ARGUS_AGENT_SHA256=<sha256>               # 本地二进制的校验值（可选）
-#   ARGUS_VERSION=0.1.0                       # 覆盖发版版本
+#   ARGUS_VERSION=0.1.1                       # 覆盖发版版本
 set -euo pipefail
 
-VERSION="${ARGUS_VERSION:-0.1.0}"
+VERSION="${ARGUS_VERSION:-0.1.1}"
 RELEASE_BASE="https://github.com/Tao314/argus/releases/download"
 CENTRE="${ARGUS_CENTRE_URL:-}"
 AGENT_ID=""

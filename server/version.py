@@ -1,8 +1,8 @@
-"""Single version source: repo-root VERSION file (0.1.0, do not bump)."""
+"""Single version source: repo-root VERSION file (0.1.1, do not bump)."""
 import os
 from pathlib import Path
 
-_DEFAULT = "0.1.0"
+_DEFAULT = "0.1.1"
 
 
 def get_version() -> str:

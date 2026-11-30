@@ -18,8 +18,20 @@
  *    processes = Top processes of the latest batch (per-batch snapshot).
  *  GET  /api/hosts/{id}       -> {agent_id,name,os,arch,status,metric_scope,
  *    agent_version,restart_count,spool_backlog,last_report_at,
+ *    last_report_ip,host_info:{hostname,cpu_model,cpu_cores,cpu_threads,
+ *    cpu_mhz,mem_total_gb,swap_total_gb},
  *    cpu:{avg,max,latest,p95},
  *    latest:{cpu_pct,mem_pct,disk_pct,disk_mount,load1,load5,load15,uptime_sec}}
+ *  GET  /api/hosts/{id}/history?range=3h -> {range,from,to,bucket_sec,
+ *    points:[{ts,cpu_pct,cpu_user_pct,cpu_system_pct,steal_pct,iowait_pct,
+ *    mem_pct,mem_used_gb,swap_pct,load1,load5,load15,net_rx_mbps,
+ *    net_tx_mbps,disk_pct,disk_read_mbps,disk_write_mbps,ping_ms,
+ *    ping_loss_pct}], stats:{metric:{current,avg,max}},
+ *    mounts:[{mount,pct,used_gb,total_gb}],
+ *    disk_mounts:[{mount,points:[{ts,pct}],stats:{current,avg,max}}]}
+ *    Bucketed averages (<=500 points), stats from raw points in range.
+ *    The detail page draws these static history curves; it never runs
+ *    the 1 s interpolation — that lives only on the overview cards.
  *  POST /api/hosts            -> {agent_id,name,bootstrap_token,install_command}
  *  POST /api/hosts/{id}/reissue-install -> {agent_id,name,bootstrap_token,install_command}
  *  DELETE /api/hosts/{id}     -> {deleted:true, agent_id} (same for unknown ids)
@@ -29,8 +41,8 @@
  *  POST /api/auth/login       {email,password} -> {token,user}
  *  GET  /api/auth/me          -> {id,email,role,created_at}
  * NOTE: there is no GET /api/overview in app.py — the overview uses GET /api/hosts.
- * There is no time-series or process endpoint yet, so history charts and the
- * process table honestly render N/A instead of faked data.
+ * The detail page has no process-history endpoint; the process table
+ * renders the latest batch snapshot only.
  */
 (function () {
   "use strict";
@@ -53,11 +65,10 @@
   var currentView = "login";
   var overviewSig = ""; // host set + statuses; rebuild cards only when it changes
   var playback = {}; // agent_id -> {batchId, points, idx, step, sampleSec, host}
-  var detailSig = ""; // agent_id + status + batch_id; rebuild detail only when it changes
-  var detailState = null; // {agentId, batchId, points, idx, step, sampleSec, host, offline, procsPrev, procsCurr, sparks}
+  var detailSig = ""; // agent_id + status + batch_id + tab + range; rebuild detail only when it changes
   var currentDetailId = null;
   var showDeleted = false;
-  var range = "1h"; // shared history range for the whole detail page (1h/24h/7d)
+  var detailTab = "all"; // all/cpu/ram/net/disk/misc; each tab remembers its own range (see detailRanges)
 
   function $(s, r) { return (r || document).querySelector(s); }
   function $all(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -123,10 +134,15 @@
       if (el) el.style.display = v === view ? "" : "none";
     });
     $("#topbar").style.display = view === "login" ? "none" : "";
+    var page = document.querySelector(".page");
+    // Detail charts use the wider 1440px layout (§16); other views stay 1080px.
+    if (page) page.classList.toggle("detail-page", view === "detail");
     currentView = view;
     stopPoll(); stopDisplay();
     if (view === "overview") { loadOverview(); restartPoll(loadOverview); startDisplay(); }
-    if (view === "detail" && currentDetailId) { loadDetail(); restartPoll(loadDetail); startDisplay(); }
+    if (view === "detail" && currentDetailId) { loadDetail(); restartPoll(loadDetail); }
+    // Detail never starts the 1 s display timer: its history curves
+    // are static and only change when a new report batch arrives.
     if (view === "settings") renderSettings();
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
@@ -408,16 +424,9 @@
     }
     return currentPoint(st);
   }
-  // Progress through the whole batch, 0..1: drives the process-table
-  // interpolation (previous batch snapshot -> current batch snapshot).
-  function batchProgress(st) {
-    var n = st.points.length;
-    if (n <= 1 || st.idx >= n - 1) return 1;
-    return (st.idx + st.step / st.sampleSec) / (n - 1);
-  }
   function displayTick() {
+    // Overview only: the detail page is static history and never ticks.
     if (currentView === "overview") overviewTick();
-    else if (currentView === "detail") detailTick();
   }
   function overviewTick() {
     if (showDeleted) return;
@@ -454,178 +463,309 @@
     });
   }
 
-  /* ---------- detail playback ----------
-   * Same 1 s interpolation as the overview, driven by the row's batch
-   * points. Numeric values move every second; the sparklines are drawn
-   * once per batch from real points only, and only the head dot moves;
-   * the process table interpolates between the previous and current
-   * batch snapshots (matched by PID) over the batch. History aggregates
-   * (Avg/Max/p95) are static per batch and never interpolated. Offline
-   * holds the last real point. */
-  function sparkGeom(points, getVal) {
-    var nums = points.map(getVal).filter(function (v) { return v != null; });
-    var lo = nums.length ? Math.min.apply(null, nums) : 0;
-    var hi = nums.length ? Math.max.apply(null, nums) : 1;
-    if (hi - lo < 1e-9) hi = lo + 1;
-    return { n: points.length, lo: lo, hi: hi };
+  /* ---------- detail: history charts (static) ----------
+   * Per ~/workspace/argus-detail-design.md (ChatGPT, 2026-11-30): the
+   * detail page shows HISTORY, never a live tick. Curves are drawn
+   * once from the real points the history endpoint returns; numbers
+   * only change when a new report batch arrives. No 1 s interpolation,
+   * no moving dot, no process sliding — the overview card is the only
+   * place that moves every second. Missing stretches break the line
+   * (never bridged, never zero-filled); unsupported metrics are not
+   * shown at all. Offline keeps its history; the page is not greyed.
+   * Default range 24h; each tab remembers its own last range. */
+  var DETAIL_TABS = ["all", "cpu", "ram", "net", "disk", "misc"];
+  var RANGES = ["3h", "6h", "12h", "24h", "72h", "7d", "15d", "30d", "3m", "6m", "1y", "3y", "6y"];
+  var detailRanges = { all: "24h", cpu: "24h", ram: "24h", net: "24h", disk: "24h", misc: "24h" };
+  var serverInfoCollapsed = false;
+  function detailRange() { return detailRanges[detailTab] || "24h"; }
+  // §18 unified chart palette (muted, Argus palette A family).
+  var CHART_COLORS = {
+    cpu: "#5879A8", user: "#8A6FA8", system: "#4D8C83",
+    iowait: "#B08A4E", steal: "#B66B7B", mem: "#8A6FA8",
+    swap: "#B66B7B", rx: "#4D8C83", tx: "#B66B7B",
+    disk: "#B08A4E", read: "#5879A8", write: "#B66B7B",
+    load1: "#6B7280", load5: "#5879A8", load15: "#8A6FA8",
+    ping: "#738B58"
+  };
+  var CHART_W = 600, CHART_H = 200, CHART_PL = 46, CHART_PR = 10, CHART_PT = 10, CHART_PB = 22;
+  function fmtRel(iso) {
+    if (!iso) return "N/A";
+    var d = new Date(iso).getTime();
+    if (isNaN(d)) return "N/A";
+    var s = Math.max(0, Math.floor((Date.now() - d) / 1000));
+    if (s < 60) return t("rel_now");
+    if (s < 3600) return t("rel_min").replace("{n}", Math.floor(s / 60));
+    if (s < 86400) return t("rel_hour").replace("{n}", Math.floor(s / 3600));
+    return t("rel_day").replace("{n}", Math.floor(s / 86400));
   }
-  function sparkXY(g, i, frac, value) {
-    var x = 2 + ((i + frac) / Math.max(1, g.n - 1)) * 116;
-    var y = value == null ? null : 2 + (1 - (value - g.lo) / (g.hi - g.lo)) * 32;
-    return { x: x.toFixed(1), y: y == null ? null : y.toFixed(1) };
+  // X-axis labels adapt to the range (§7): short ranges HH:MM, 12h/24h
+  // hours, 72h/7d date + hour, 15d–6m date, 1y–6y month.
+  function fmtAxisTime(range, ts) {
+    var d = new Date(ts);
+    if (isNaN(d.getTime())) return "";
+    var p = function (n) { return (n < 10 ? "0" : "") + n; };
+    if (range === "1h" || range === "3h" || range === "6h") return p(d.getHours()) + ":" + p(d.getMinutes());
+    if (range === "12h" || range === "24h") return p(d.getHours()) + ":00";
+    if (range === "72h" || range === "7d") return (d.getMonth() + 1) + "/" + d.getDate() + " " + p(d.getHours()) + ":00";
+    if (range === "15d" || range === "30d" || range === "3m" || range === "6m") return (d.getMonth() + 1) + "/" + d.getDate();
+    return d.getFullYear() + "-" + p(d.getMonth() + 1);
   }
-  // SVG sparkline: one polyline segment per contiguous run of real
-  // points (a null breaks the line instead of being bridged), plus a
-  // head dot the display tick moves. viewBox 120x36.
-  function sparkSVG(key, points, getVal) {
-    if (points.length < 2) return "";
-    var g = sparkGeom(points, getVal);
-    var segs = [], run = [];
-    function flush() {
-      if (run.length > 1) segs.push('<polyline points="' + run.join(" ") + '" fill="none" stroke="#2563EB" stroke-width="1.5"/>');
-      else if (run.length === 1) segs.push('<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="#2563EB"/>');
-      run = [];
-    }
-    points.forEach(function (p, i) {
-      var v = getVal(p);
-      if (v == null) { flush(); return; }
-      var xy = sparkXY(g, i, 0, v);
-      run.push(xy.x + "," + xy.y);
-    });
-    flush();
-    if (!segs.length) return "";
-    var head = sparkXY(g, 0, 0, getVal(points[0]));
-    return '<svg class="spark-svg" viewBox="0 0 120 36" preserveAspectRatio="none">' +
-      segs.join("") +
-      '<circle data-head="' + key + '" cx="' + head.x + '" cy="' + (head.y == null ? 18 : head.y) + '" r="3" fill="#2563EB"/></svg>';
+  // Net values are stored in Mbps (megabits/s); one chart, one unit.
+  function bitsUnit(maxV) {
+    if (maxV >= 1000) return { div: 1000, unit: " Gbps" };
+    if (maxV >= 1) return { div: 1, unit: " Mbps" };
+    return { div: 0.001, unit: " Kbps" };
   }
-  function buildSparkGeoms(points) {
-    return {
-      cpu: sparkGeom(points, function (p) { return p.cpu_pct; }),
-      mem: sparkGeom(points, function (p) { return p.mem_pct; }),
-      disk: sparkGeom(points, function (p) { return p.disk_pct; }),
-      net: sparkGeom(points, function (p) { return p.net_rx_mbps; }),
-      load: sparkGeom(points, function (p) { return p.load1; })
-    };
+  function bitsFmt(maxV) {
+    var u = bitsUnit(maxV);
+    return function (v) { return v == null ? "N/A" : fmtNum(v / u.div, u.unit); };
   }
-  function paintDetail(vals, host, progress, st) {
-    var body = $("#detail-body");
-    if (!body) return;
-    var status = (host && host.status) || "Normal";
-    function setF(field, text) {
-      var el = body.querySelector('[data-field="' + field + '"]');
-      if (el) el.textContent = text;
-    }
-    function setBar(field, value) {
-      var bar = body.querySelector('[data-bar="' + field + '"]');
-      if (bar) {
-        bar.style.width = (value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
-        bar.parentElement.className = "bar " + barClass(value, status);
-      }
-      setF(field, fmtPct(value));
-    }
-    setBar("cpu", vals.cpu_pct);
-    setBar("mem", vals.mem_pct);
-    setBar("disk", vals.disk_pct);
-    var dm = body.querySelector('[data-field="disk-mount"]');
-    if (dm) dm.textContent = vals.disk_mount ? t("disk_worst") + " " + vals.disk_mount : "";
-    setF("d-sum-cpu", fmtPct(vals.cpu_pct));
-    setF("d-sum-mem", fmtPct(vals.mem_pct));
-    setF("d-sum-disk", fmtPct(vals.disk_pct));
-    var net = (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
-      ? "N/A" : "↓ " + fmtNum(vals.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(vals.net_tx_mbps, " Mbps");
-    setF("d-sum-net", net);
-    setF("d-net-val", net);
-    ["load1", "load5", "load15"].forEach(function (k) {
-      setF("d-sum-" + k, fmtNum(vals[k]));
-      setF("d-cpu-" + k, fmtNum(vals[k]));
-    });
-    setF("d-cpu-cur", fmtPct(vals.cpu_pct));
-    setF("d-mem-val", fmtPct(vals.mem_pct));
-    setF("d-disk-val", fmtPct(vals.disk_pct));
-    setF("d-sum-uptime", fmtUptime(vals.uptime_sec));
-    setF("d-uptime-val", fmtUptime(vals.uptime_sec));
-    // Sparkline heads: move along the real-points curve.
-    if (st && st.sparks && st.points.length > 1) {
-      var heads = { cpu: vals.cpu_pct, mem: vals.mem_pct, disk: vals.disk_pct,
-                    net: vals.net_rx_mbps, load: vals.load1 };
-      var frac = st.idx >= st.points.length - 1 ? 0 : st.step / st.sampleSec;
-      Object.keys(heads).forEach(function (key) {
-        var el = body.querySelector('[data-head="' + key + '"]');
-        if (!el) return;
-        var xy = sparkXY(st.sparks[key], st.idx, frac, heads[key]);
-        if (xy.y == null) { el.setAttribute("visibility", "hidden"); return; }
-        el.setAttribute("visibility", "visible");
-        el.setAttribute("cx", xy.x);
-        el.setAttribute("cy", xy.y);
+  // Disk I/O is stored in Mbps (megabits); the design shows MB/s.
+  function fmtMBps(v) { return v == null ? "N/A" : fmtNum(v / 8, " MB/s"); }
+  // SVG history chart: one polyline per line, nulls break the line
+  // (a missing stretch is a gap, never bridged). Percent charts are
+  // fixed 0–100%; everything else scales 0..max. viewBox 600x200.
+  function chartSVG(hist, lines, fmtVal, pct) {
+    var pts = (hist && hist.points) || [];
+    if (!pts.length) return "";
+    var from = new Date(hist.from).getTime(), to = new Date(hist.to).getTime();
+    if (!(to > from)) return "";
+    var max = 0, anyData = false;
+    lines.forEach(function (ln) {
+      pts.forEach(function (p) {
+        if (p[ln.key] != null) { anyData = true; if (p[ln.key] > max) max = p[ln.key]; }
       });
-    }
-    // Process table: matched PIDs glide from the previous batch snapshot
-    // to the current one; a process only in the current snapshot shows
-    // its real value as-is (no faked ramp).
-    if (st) {
-      var prev = {};
-      (st.procsPrev || []).forEach(function (p) { prev[p.pid] = p; });
-      (st.procsCurr || []).forEach(function (p) {
-        var q = prev[p.pid];
-        var cpu = q ? lerpNum(q.cpu_pct, p.cpu_pct, progress) : p.cpu_pct;
-        var mem = q ? lerpNum(q.mem_mb, p.mem_mb, progress) : p.mem_mb;
-        var cEl = body.querySelector('[data-proc-cpu="' + p.pid + '"]');
-        if (cEl) cEl.textContent = fmtNum(cpu) + "%";
-        var mEl = body.querySelector('[data-proc-mem="' + p.pid + '"]');
-        if (mEl) mEl.textContent = fmtNum(mem) + " MB";
-      });
-    }
-  }
-  function detailTick() {
-    var st = detailState;
-    if (!st || !st.points.length || st.offline) return;
-    paintDetail(advanceState(st), st.host, batchProgress(st), st);
-  }
-  function syncDetail(d, row, prevProcs) {
-    var pts = (row && row.points) || [];
-    if (!row || d.status === "Offline") {
-      // Frozen at the last real point; never interpolate or extrapolate.
-      var last = pts.length ? pts[pts.length - 1] : (d.latest || {});
-      if (detailState) {
-        detailState.offline = true;
-        paintDetail(last, d, 1, detailState);
-      } else if (pts.length) {
-        paintDetail(last, d, 1, { points: pts, idx: pts.length - 1, step: 0,
-          sampleSec: sampleSec, procsPrev: [], procsCurr: row.processes || [],
-          sparks: buildSparkGeoms(pts) });
+    });
+    if (!anyData) return "";
+    var top = pct ? 100 : Math.max(1, max * 1.1);
+    function X(ts) { return CHART_PL + (new Date(ts).getTime() - from) / (to - from) * (CHART_W - CHART_PL - CHART_PR); }
+    function Y(v) { return CHART_PT + (1 - v / top) * (CHART_H - CHART_PT - CHART_PB); }
+    var ticks = pct ? [0, 25, 50, 75, 100] : [0, top / 3, 2 * top / 3, top];
+    var out = '<svg class="chart-svg" viewBox="0 0 ' + CHART_W + " " + CHART_H + '" preserveAspectRatio="none">';
+    ticks.forEach(function (tv) {
+      var y = Y(tv);
+      out += '<line x1="' + CHART_PL + '" y1="' + y.toFixed(1) + '" x2="' + (CHART_W - CHART_PR) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
+      out += '<text x="' + (CHART_PL - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#98A2B3">' + esc(fmtVal(tv)) + "</text>";
+    });
+    [0, 1 / 3, 2 / 3, 1].forEach(function (f) {
+      var ts = new Date(from + f * (to - from)).toISOString();
+      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (CHART_H - 6) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
+    });
+    lines.forEach(function (ln) {
+      var run = [];
+      function flush() {
+        if (run.length > 1) out += '<polyline points="' + run.join(" ") + '" fill="none" stroke="' + ln.color + '" stroke-width="2"/>';
+        else if (run.length === 1) out += '<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="' + ln.color + '"/>';
+        run = [];
       }
-      return;
-    }
-    if (detailState && detailState.agentId === d.agent_id && detailState.batchId === row.batch_id) {
-      detailState.host = d; detailState.offline = false;
-      paintDetail(currentPoint(detailState), d, batchProgress(detailState), detailState);
-      return;
-    }
-    detailState = {
-      agentId: d.agent_id, batchId: row.batch_id, points: pts, idx: 0, step: 0,
-      sampleSec: sampleSec, host: d, offline: false,
-      procsPrev: prevProcs || (detailState ? detailState.procsCurr : []),
-      procsCurr: row.processes || [],
-      sparks: buildSparkGeoms(pts)
-    };
-    if (pts.length) paintDetail(pts[0], d, 0, detailState);
-    else paintDetail(d.latest || {}, d, 1, detailState);
+      pts.forEach(function (p) {
+        var v = p[ln.key];
+        if (v == null) { flush(); return; }
+        run.push(X(p.ts).toFixed(1) + "," + Y(v).toFixed(1));
+      });
+      flush();
+    });
+    out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (CHART_H - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
+    return out;
   }
-  function updateDetail(d, row) {
-    var batchId = row && row.batch_id;
-    var sig = (d.agent_id || "") + ":" + d.status + ":" + (batchId || "");
+  // Lines with no data at all in this range are dropped (unsupported
+  // metric: not shown, never zero-filled). Partial data keeps the line.
+  function linesWithData(hist, lines) {
+    var pts = (hist && hist.points) || [];
+    return lines.filter(function (ln) {
+      return pts.some(function (p) { return p[ln.key] != null; });
+    });
+  }
+  function legendHTML(hist, lines, fmtVal) {
+    return '<div class="legend">' + lines.map(function (ln) {
+      var st = hist.stats && hist.stats[ln.key];
+      var cur = st ? st.current : null;
+      return '<span class="legend-item"><i style="background:' + ln.color + '"></i>' + esc(ln.label) +
+        " <b>" + esc(cur == null ? "—" : fmtVal(cur)) + "</b></span>";
+    }).join("") + "</div>";
+  }
+  // Single-line chart: Current / Average / Max, three columns (§13).
+  function stats3HTML(hist, key, fmtVal) {
+    var st = hist.stats && hist.stats[key];
+    function v(x) { return x == null ? "—" : fmtVal(x); }
+    return '<div class="stat3">' +
+      "<div><div class='k'>" + esc(t("current")) + "</div><div class='v'>" + esc(v(st && st.current)) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("avg")) + "</div><div class='v'>" + esc(v(st && st.avg)) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("max")) + "</div><div class='v'>" + esc(v(st && st.max)) + "</div></div></div>";
+  }
+  // Multi-line chart: compact table, one row per line (§13).
+  function statsTableHTML(hist, lines, fmtVal) {
+    var rows = lines.map(function (ln) {
+      var st = hist.stats && hist.stats[ln.key];
+      function v(x) { return x == null ? "—" : fmtVal(x); }
+      return "<tr><td style='color:" + ln.color + "'>" + esc(ln.label) + "</td>" +
+        "<td class='num'>" + esc(v(st && st.current)) + "</td>" +
+        "<td class='num'>" + esc(v(st && st.avg)) + "</td>" +
+        "<td class='num'>" + esc(v(st && st.max)) + "</td></tr>";
+    }).join("");
+    return '<div class="table-wrap"><table class="stat-table"><thead><tr><th></th><th class="num">' + esc(t("current")) + '</th><th class="num">' + esc(t("avg")) + '</th><th class="num">' + esc(t("max")) + "</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+  }
+  // One chart card: title + chart + legend + stats. statKind "single"
+  // (3 columns) or "table" (one row per line). No data at all in this
+  // range -> title + light empty state, never a fake curve.
+  function chartCard(title, hist, lines, fmtVal, statKind, opts) {
+    opts = opts || {};
+    var live = linesWithData(hist, lines);
+    var body;
+    if (!live.length) {
+      body = '<p class="na">' + esc(t("na_chart")) + "</p>";
+    } else {
+      CHART_LINES.push({ lines: live, fmt: fmtVal, hist: hist });
+      var svg = chartSVG(hist, live, fmtVal, !!opts.pct);
+      body = '<div class="chart-wrap">' + svg +
+        '<div class="chart-tip"></div></div>' +
+        legendHTML(hist, live, fmtVal) +
+        (statKind === "table" ? statsTableHTML(hist, live, fmtVal)
+          : stats3HTML(hist, live[0].key, fmtVal));
+      if (opts.note) body += '<div class="muted" style="margin-top:4px">' + esc(opts.note) + "</div>";
+    }
+    return '<section class="card"><h2>' + esc(title) + "</h2>" + body + "</section>";
+  }
+  function cpuChart(hist) {
+    return chartCard(t("chart_cpu"), hist, [
+      { key: "cpu_pct", label: t("cpu"), color: CHART_COLORS.cpu },
+      { key: "cpu_user_pct", label: t("cpu_user"), color: CHART_COLORS.user },
+      { key: "cpu_system_pct", label: t("cpu_system"), color: CHART_COLORS.system },
+      { key: "iowait_pct", label: t("iowait"), color: CHART_COLORS.iowait },
+      { key: "steal_pct", label: t("steal"), color: CHART_COLORS.steal }
+    ], fmtPct, "table", { pct: true, fmtKey: "pct" });
+  }
+  function memChart(hist, hostInfo) {
+    var st = hist.stats || {};
+    var used = st.mem_used_gb && st.mem_used_gb.current;
+    var total = hostInfo && hostInfo.mem_total_gb;
+    var note = (used != null && total)
+      ? fmtPct(st.mem_pct && st.mem_pct.current) + " · " + fmtNum(used, " GB") + " / " + fmtNum(total, " GB")
+      : null;
+    return chartCard(t("chart_mem"), hist, [
+      { key: "mem_pct", label: t("memory"), color: CHART_COLORS.mem }
+    ], fmtPct, "single", { pct: true, fmtKey: "pct", note: note });
+  }
+  function swapChart(hist, hostInfo) {
+    // No Swap configured and no data: the chart is not shown at all.
+    // Configured but no data in this range: title + empty state.
+    var hasData = linesWithData(hist, [{ key: "swap_pct" }]).length > 0;
+    var configured = hostInfo && hostInfo.swap_total_gb > 0;
+    if (!hasData && !configured) return "";
+    return chartCard(t("chart_swap"), hist, [
+      { key: "swap_pct", label: t("swap"), color: CHART_COLORS.swap }
+    ], fmtPct, "single", { pct: true, fmtKey: "pct" });
+  }
+  function netChart(hist) {
+    var max = 0;
+    (hist.points || []).forEach(function (p) {
+      [p.net_rx_mbps, p.net_tx_mbps].forEach(function (v) {
+        if (v != null && v > max) max = v;
+      });
+    });
+    return chartCard(t("chart_net"), hist, [
+      { key: "net_rx_mbps", label: t("net_rx"), color: CHART_COLORS.rx },
+      { key: "net_tx_mbps", label: t("net_tx"), color: CHART_COLORS.tx }
+    ], bitsFmt(max), "table", { fmtKey: "bits" });
+  }
+  function diskUsageCharts(hist) {
+    // One chart per mount (§11); falls back to the worst-mount series
+    // when the host has no per-mount history (older Agent).
+    var mounts = (hist && hist.disk_mounts) || [];
+    if (mounts.length) {
+      return mounts.map(function (dm) {
+        var sub = { points: dm.points, from: hist.from, to: hist.to,
+                    stats: { pct: dm.stats } };
+        return chartCard(t("chart_disk") + " · " + dm.mount, sub, [
+          { key: "pct", label: t("disk"), color: CHART_COLORS.disk }
+        ], fmtPct, "single", { pct: true, fmtKey: "pct" });
+      }).join("");
+    }
+    return chartCard(t("chart_disk"), hist, [
+      { key: "disk_pct", label: t("disk"), color: CHART_COLORS.disk }
+    ], fmtPct, "single", { pct: true, fmtKey: "pct" });
+  }
+  function diskIoChart(hist) {
+    return chartCard(t("chart_disk_io"), hist, [
+      { key: "disk_read_mbps", label: t("disk_read"), color: CHART_COLORS.read },
+      { key: "disk_write_mbps", label: t("disk_write"), color: CHART_COLORS.write }
+    ], fmtMBps, "table", { fmtKey: "mbps" });
+  }
+  function loadChart(hist, isWin) {
+    if (isWin) return "";
+    return chartCard(t("chart_load"), hist, [
+      { key: "load1", label: t("load1"), color: CHART_COLORS.load1 },
+      { key: "load5", label: t("load5"), color: CHART_COLORS.load5 },
+      { key: "load15", label: t("load15"), color: CHART_COLORS.load15 }
+    ], function (v) { return fmtNum(v); }, "table", { fmtKey: "num" });
+  }
+  function mountsTable(hist) {
+    var mounts = (hist && hist.mounts) || [];
+    if (!mounts.length) return '<p class="na">' + esc(t("na_disk_list")) + "</p>";
+    return '<div class="table-wrap"><table><thead><tr><th>' + esc(t("mount")) + "</th><th class='num'>" + esc(t("total")) + "</th><th class='num'>" + esc(t("used")) + "</th><th class='num'>" + esc(t("available")) + "</th><th class='num'>" + esc(t("disk")) + "</th></tr></thead><tbody>" +
+      mounts.map(function (m) {
+        var avail = (m.total_gb != null && m.used_gb != null) ? m.total_gb - m.used_gb : null;
+        return "<tr><td>" + esc(m.mount) + "</td><td class='num'>" + fmtNum(m.total_gb, " GB") + "</td><td class='num'>" + fmtNum(m.used_gb, " GB") + "</td><td class='num'>" + fmtNum(avail, " GB") + "</td><td class='num'>" + fmtPct(m.pct) + "</td></tr>";
+      }).join("") + "</tbody></table></div>";
+  }
+  // Hover / touch tooltip: time + every line's value at the nearest
+  // real point, with a vertical guide line. Display only — it never
+  // invents values between points.
+  function bindChartTips() {
+    $all(".chart-wrap").forEach(function (wrap) {
+      var data = wrap._chart;
+      if (!data || !data.hist || !data.hist.points || !data.hist.points.length) return;
+      var svg = wrap.querySelector("svg");
+      var tip = wrap.querySelector(".chart-tip");
+      var cross = wrap.querySelector(".chart-cross");
+      if (!svg || !tip || !cross) return;
+      var fmtVal = data.fmt || fmtNum;
+      function showTip(clientX) {
+        var rect = svg.getBoundingClientRect();
+        var from = new Date(data.hist.from).getTime(), to = new Date(data.hist.to).getTime();
+        var frac = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width * CHART_W - CHART_PL) / (CHART_W - CHART_PL - CHART_PR)));
+        var target = from + frac * (to - from);
+        var best = 0, bestD = Infinity;
+        data.hist.points.forEach(function (p, i) {
+          var dd = Math.abs(new Date(p.ts).getTime() - target);
+          if (dd < bestD) { bestD = dd; best = i; }
+        });
+        var p = data.hist.points[best];
+        var x = CHART_PL + (new Date(p.ts).getTime() - from) / (to - from) * (CHART_W - CHART_PL - CHART_PR);
+        cross.setAttribute("x1", x.toFixed(1));
+        cross.setAttribute("x2", x.toFixed(1));
+        cross.style.display = "";
+        tip.innerHTML = "<b>" + esc(fmtTime(p.ts)) + "</b><br>" + data.lines.map(function (ln) {
+          var v = p[ln.key];
+          return esc(ln.label) + ": " + esc(v == null ? "—" : fmtVal(v));
+        }).join("<br>");
+        tip.style.display = "block";
+        tip.style.left = Math.max(0, Math.min(rect.width - tip.offsetWidth, (clientX - rect.left) + 12)) + "px";
+        tip.style.top = "8px";
+      }
+      svg.addEventListener("mousemove", function (e) { showTip(e.clientX); });
+      svg.addEventListener("mouseleave", function () { tip.style.display = "none"; cross.style.display = "none"; });
+      svg.addEventListener("touchmove", function (e) { if (e.touches[0]) showTip(e.touches[0].clientX); }, { passive: true });
+    });
+  }
+  // Attach the backing data to each rendered chart (for the tooltip);
+  // called once per render, after innerHTML is set.
+  function wireChartTips(hist) {
+    $all("#detail-body .chart-wrap").forEach(function (wrap, i) {
+      var entry = CHART_LINES[i] || { lines: [], fmt: fmtNum, hist: hist };
+      wrap._chart = { hist: entry.hist || hist, lines: entry.lines, fmt: entry.fmt };
+    });
+  }
+  var CHART_LINES = []; // lines per rendered chart, in render order
+  function updateDetail(d, row, hist) {
+    var sig = (d.agent_id || "") + ":" + d.status + ":" + (row && row.batch_id || "") + ":" + detailTab + ":" + detailRange();
     if (sig !== detailSig) {
       detailSig = sig;
-      // Keep the previous batch's processes across the rebuild: the
-      // process table interpolates from them to the new snapshot.
-      var prevProcs = detailState ? detailState.procsCurr : null;
-      renderDetail(d, row); // full rebuild incl. sparklines + process rows
-      detailState = null;
-      syncDetail(d, row, prevProcs);
-      return;
+      renderDetail(d, row, hist);
     }
-    syncDetail(d, row);
+    // Same batch/tab/range: nothing on the detail page moves until a
+    // new report batch arrives (then the signature changes and the
+    // page rebuilds from real points).
   }
   function setMetric(card, field, value, status) {
     var v = card.querySelector('[data-field="' + field + '"]');
@@ -665,10 +805,12 @@
   /* ---------- detail ---------- */
   function loadDetail() {
     var id = currentDetailId;
-    Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts")])
+    var range = detailRange();
+    Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts"),
+                 api("/api/hosts/" + encodeURIComponent(id) + "/history?range=" + range)])
       .then(function (res) {
         applyPollInterval(res[1].sample_interval_sec, loadDetail);
-        updateDetail(res[0], (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0]);
+        updateDetail(res[0], (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0], res[2]);
       }).catch(function (e) {
         if (e.status === 401) { logout(); return; }
         if (e.status === 404) { go("#/overview"); return; }
@@ -676,131 +818,163 @@
         if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
       });
   }
-  // Real Top-process rows from the latest batch snapshot; the numeric
-  // cells carry data-proc-* so the 1 s tick can update them in place.
-  // Empty when the host never reported processes.
+  // Top-process rows from the latest batch snapshot, rendered once per
+  // batch. Static: the detail page never slides them.
   function procRows(row) {
     var procs = (row && row.processes) || [];
     if (!procs.length) return "<tr><td colspan='4' class='muted'>" + esc(t("na_processes")) + "</td></tr>";
     return procs.map(function (p) {
       return "<tr><td class='num'>" + p.pid + "</td><td>" + esc(p.name) + "</td>" +
-        "<td class='num' data-proc-cpu=\"" + p.pid + "\">" + fmtNum(p.cpu_pct) + "%</td>" +
-        "<td class='num' data-proc-mem=\"" + p.pid + "\">" + fmtNum(p.mem_mb) + " MB</td></tr>";
+        "<td class='num'>" + fmtNum(p.cpu_pct) + "%</td>" +
+        "<td class='num'>" + fmtNum(p.mem_mb) + " MB</td></tr>";
     }).join("");
   }
-  function renderDetail(d, row) {
+  // Server Info (§4): one card, four groups, label above value,
+  // expanded by default, collapsible via the header. Values are the
+  // Agent's real reported fields; anything unknown shows N/A, except
+  // MHz which is hidden when unknown. Offline keeps last-known info
+  // and does not grey the page.
+  function serverInfoCard(d, row, hist) {
+    var hi = d.host_info || {};
     var L = d.latest || {};
-    var isWin = (d.os || "").toLowerCase().indexOf("win") !== -1;
-    $("#detail-name").textContent = d.name || d.agent_id;
-    $("#detail-status").innerHTML = statusBadge(d.status);
-    $("#detail-body").innerHTML =
-      '<section class="card"><h2>' + esc(t("sec_header")) + "</h2>" +
-      '<div class="kv">' +
-      "<div><div class='k'>" + esc(t("host_name")) + "</div><div class='v'>" + esc(d.name || "—") + "</div></div>" +
-      "<div><div class='k'>" + esc(t("os_arch")) + "</div><div class='v'>" + esc((d.os || "—") + " / " + (d.arch || "—")) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("agent_version")) + "</div><div class='v'>" + esc(d.agent_version || "N/A") + "</div></div>" +
-      "<div><div class='k'>" + esc(t("metric_scope")) + "</div><div class='v'>" + esc(d.metric_scope === "container" ? t("scope_container") : t("scope_host")) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("last_seen")) + "</div><div class='v'>" + fmtTime(d.last_report_at) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("restart_count")) + "</div><div class='v'>" + (d.restart_count == null ? "N/A" : d.restart_count) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("spool")) + "</div><div class='v'>" + (d.spool_backlog == null ? "N/A" : d.spool_backlog) + "</div></div>" +
-      "</div>" +
+    var sysTime = (row && row.points && row.points.length)
+      ? row.points[row.points.length - 1].ts : d.last_report_at;
+    var diskTotal = 0;
+    (hist.mounts || []).forEach(function (m) { if (m.total_gb) diskTotal += m.total_gb; });
+    function field(label, value) {
+      if (value == null || value === "") value = "N/A";
+      return "<div><div class='k'>" + esc(label) + "</div><div class='v'>" + esc(value) + "</div></div>";
+    }
+    var groups =
+      '<div class="si-group"><h3>' + esc(t("si_status")) + "</h3><div class='kv'>" +
+      field(t("last_update"), fmtTime(d.last_report_at) + (d.last_report_at ? " · " + fmtRel(d.last_report_at) : "")) +
+      field(t("system_time"), fmtTime(sysTime)) +
+      field(t("hostname"), hi.hostname || null) +
+      field(t("agent_version"), d.agent_version || null) +
+      "</div></div>" +
+      '<div class="si-group"><h3>' + esc(t("si_system")) + "</h3><div class='kv'>" +
+      field(t("os_arch"), (d.os || "") + (d.arch ? " / " + d.arch : "") || null) +
+      field(t("uptime"), fmtUptime(L.uptime_sec)) +
+      field(t("ip_address"), d.last_report_ip || null) +
+      field(t("cpu_model"), hi.cpu_model || null) +
+      "</div></div>" +
+      '<div class="si-group"><h3>' + esc(t("si_cpu")) + "</h3>" +
+      (hi.cpu_model ? "<div class='si-full'>" + esc(hi.cpu_model) + "</div>" : "") +
+      "<div class='kv'>" +
+      (hi.cpu_mhz ? field(t("cpu_mhz"), fmtNum(hi.cpu_mhz, " MHz")) : "") +
+      field(t("cores"), hi.cpu_cores ? String(hi.cpu_cores) : null) +
+      field(t("threads"), hi.cpu_threads ? String(hi.cpu_threads) : null) +
+      "</div></div>" +
+      '<div class="si-group"><h3>' + esc(t("si_resources")) + "</h3><div class='kv'>" +
+      field(t("cpu_usage"), fmtPct(L.cpu_pct)) +
+      field(t("load"), fmtNum(L.load1)) +
+      field(t("mem_total"), hi.mem_total_gb ? fmtNum(hi.mem_total_gb, " GB") : null) +
+      field(t("swap_total"), hi.swap_total_gb ? fmtNum(hi.swap_total_gb, " GB") : null) +
+      field(t("disk_total"), diskTotal ? fmtNum(diskTotal, " GB") : null) +
+      "</div></div>";
+    return '<section class="card"><div class="si-head" id="si-head"><h2>' + esc(t("server_info")) +
+      ' <span class="muted" style="font-weight:400;font-size:12px">' + esc(t("server_info_sub")) + "</span></h2>" +
+      '<span class="si-chevron">' + (serverInfoCollapsed ? "▸" : "▾") + "</span></div>" +
+      '<div id="si-body" style="' + (serverInfoCollapsed ? "display:none" : "") + '">' + groups +
       '<div class="row" style="margin-top:12px">' +
       '<button class="btn btn-secondary btn-sm" id="btn-restart">' + esc(t("restart_agent")) + "</button>" +
       '<button class="btn btn-tertiary" id="btn-logs">' + esc(t("view_logs")) + "</button>" +
       '<button class="btn btn-tertiary" id="btn-mute">' + esc(t("mute_alerts")) + "</button>" +
       '<button class="btn btn-secondary btn-sm" id="btn-reissue">' + esc(t("reissue_install")) + "</button>" +
       '<button class="btn btn-danger btn-sm" id="btn-delete-host">' + esc(t("delete_host")) + "</button>" +
-      "</div></section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_summary")) + "</h2>" +
-      '<div class="grid grid-2">' +
-      "<div><div class='k muted'>" + esc(t("cpu")) + "</div><div class='stat-num' data-field=\"d-sum-cpu\">" + fmtPct(L.cpu_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("memory")) + "</div><div class='stat-num' data-field=\"d-sum-mem\">" + fmtPct(L.mem_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("disk")) + (L.disk_mount ? " · " + esc(L.disk_mount) : "") + "</div><div class='stat-num' data-field=\"d-sum-disk\">" + fmtPct(L.disk_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("network")) + "</div><div class='stat-num' style='font-size:15px' data-field=\"d-sum-net\">" +
-        ((row && (row.net_rx_mbps != null || row.net_tx_mbps != null))
-          ? "↓ " + fmtNum(row.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(row.net_tx_mbps, " Mbps") : "N/A") + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("load")) + " 1/5/15</div><div class='stat-num' style='font-size:15px'>" +
-        "<span data-field=\"d-sum-load1\">" + fmtNum(L.load1) + "</span> / " +
-        "<span data-field=\"d-sum-load5\">" + fmtNum(L.load5) + "</span> / " +
-        "<span data-field=\"d-sum-load15\">" + fmtNum(L.load15) + "</span></div></div>" +
-      "<div><div class='k muted'>" + esc(t("uptime")) + "</div><div class='stat-num' style='font-size:15px' data-field=\"d-sum-uptime\">" + fmtUptime(L.uptime_sec) + "</div></div>" +
-      "</div></section>" +
-
-      '<section class="card"><div class="row-between"><h2>' + esc(t("sec_cpu")) + "</h2>" +
-      rangeSelector() + "</div>" +
-      metricBar(t("cpu"), L.cpu_pct, d.status, "", "cpu") +
-      '<div class="kv" style="margin-top:8px">' +
-      "<div><div class='k'>" + esc(t("current")) + "</div><div class='v' data-field=\"d-cpu-cur\">" + fmtPct(d.cpu ? d.cpu.latest : L.cpu_pct) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("avg")) + "</div><div class='v' data-field=\"d-cpu-avg\">" + fmtPct(d.cpu ? d.cpu.avg : null) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("max")) + "</div><div class='v' data-field=\"d-cpu-max\">" + fmtPct(d.cpu ? d.cpu.max : null) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("p95")) + "</div><div class='v' data-field=\"d-cpu-p95\">" + fmtPct(d.cpu ? d.cpu.p95 : null) + "</div></div>" +
-      "</div>" +
-      ((row && row.points && row.points.length >= 2)
-        ? '<div class="spark" data-spark="cpu">' + sparkSVG("cpu", row.points, function (p) { return p.cpu_pct; }) + "</div>"
-        : '<p class="na" style="margin-top:8px">' + esc(t("na_history")) + "</p>") +
-      '<div class="muted">' + esc(t("load")) + ": " +
-        "<span data-field=\"d-cpu-load1\">" + fmtNum(L.load1) + "</span> / " +
-        "<span data-field=\"d-cpu-load5\">" + fmtNum(L.load5) + "</span> / " +
-        "<span data-field=\"d-cpu-load15\">" + fmtNum(L.load15) + "</span></div>" +
-      ((row && row.points && row.points.length >= 2)
-        ? '<div class="spark" data-spark="load">' + sparkSVG("load", row.points, function (p) { return p.load1; }) + "</div>"
-        : "") +
-      '<p class="na">' + esc(isWin ? t("na_load_win") : (L.load1 == null ? t("na_load") : "")) + esc(t("na_steal")) + "</p>" +
-      "</section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_mem")) + "</h2>" +
-      metricBar(t("memory"), L.mem_pct, d.status, "", "mem") +
-      '<div class="muted" style="margin-top:8px">' + esc(t("memory")) + ": <span data-field=\"d-mem-val\">" + fmtPct(L.mem_pct) + "</span></div>" +
-      ((row && row.points && row.points.length >= 2)
-        ? '<div class="spark" data-spark="mem">' + sparkSVG("mem", row.points, function (p) { return p.mem_pct; }) + "</div>"
-        : "") +
-      '<p class="na">' + esc(t("na_swap")) + "</p></section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_disk")) + "</h2>" +
-      metricBar(t("disk"), L.disk_pct, d.status, L.disk_mount || "", "disk") +
-      ((row && row.points && row.points.length >= 2)
-        ? '<div class="spark" data-spark="disk">' + sparkSVG("disk", row.points, function (p) { return p.disk_pct; }) + "</div>"
-        : "") +
-      '<p class="na" style="margin-top:8px">' + esc(t("na_disk_list")) + "</p></section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_net")) + "</h2>" +
-      '<div class="stat-num" style="font-size:15px" data-field="d-net-val">' +
-        ((row && (row.net_rx_mbps != null || row.net_tx_mbps != null))
-          ? "↓ " + fmtNum(row.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(row.net_tx_mbps, " Mbps") : "N/A") + "</div>" +
-      ((row && row.points && row.points.length >= 2)
-        ? '<div class="spark" data-spark="net">' + sparkSVG("net", row.points, function (p) { return p.net_rx_mbps; }) + "</div>"
-        : "") +
-      '<p class="na">' + esc(t("na_ping")) + "</p></section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_proc")) + "</h2>" +
-      '<div class="table-wrap"><table><thead><tr><th class="num">' + esc(t("pid")) + "</th><th>" + esc(t("proc_name")) + "</th><th class='num'>" + esc(t("proc_cpu")) + "</th><th class='num'>" + esc(t("proc_mem")) + "</th></tr></thead>" +
-      "<tbody>" + procRows(row) + "</tbody></table></div></section>" +
-
-      '<section class="card"><h2>' + esc(t("sec_uptime")) + "</h2>" +
-      '<div class="kv">' +
-      "<div><div class='k'>" + esc(t("uptime")) + "</div><div class='v' data-field=\"d-uptime-val\">" + fmtUptime(L.uptime_sec) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("agent_version")) + "</div><div class='v'>" + esc(d.agent_version || "N/A") + "</div></div>" +
-      "<div><div class='k'>" + esc(t("restart_count")) + "</div><div class='v'>" + (d.restart_count == null ? "N/A" : d.restart_count) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("spool")) + "</div><div class='v'>" + (d.spool_backlog == null ? "N/A" : d.spool_backlog) + "</div></div>" +
-      "</div>" +
-      '<p class="na" style="margin-top:8px">' + esc(t("na_events")) + "</p></section>";
-    bindDetailActions(d);
-    bindRangeButtons();
+      "</div></div></section>";
   }
-  function rangeSelector() {
-    var opts = [["1h", "range_1h"], ["24h", "range_24h"], ["7d", "range_7d"]];
-    return '<span class="selector" id="range-sel">' + opts.map(function (o) {
-      return '<button data-range="' + o[0] + '" class="' + (range === o[0] ? "active" : "") + '">' + esc(t(o[1])) + "</button>";
+  function detailTabsHTML() {
+    return '<span class="selector" id="detail-tabs">' + DETAIL_TABS.map(function (tb) {
+      return '<button data-tab="' + tb + '" class="' + (detailTab === tb ? "active" : "") + '">' + esc(t("tab_" + tb)) + "</button>";
     }).join("") + "</span>";
   }
-  function bindRangeButtons() {
-    $all("#range-sel button").forEach(function (b) {
+  function detailRangeHTML() {
+    return '<span class="selector" id="detail-range">' + RANGES.map(function (r) {
+      return '<button data-range="' + r + '" class="' + (detailRange() === r ? "active" : "") + '">' + esc(r) + "</button>";
+    }).join("") + "</span>";
+  }
+  function bindDetailTabs() {
+    $all("#detail-tabs button").forEach(function (b) {
       b.addEventListener("click", function () {
-        range = b.getAttribute("data-range");
-        $all("#range-sel button").forEach(function (x) { x.classList.toggle("active", x === b); });
+        detailTab = b.getAttribute("data-tab");
+        detailSig = ""; // rebuild with the tab's remembered range
+        loadDetail();
       });
     });
+    $all("#detail-range button").forEach(function (b) {
+      b.addEventListener("click", function () {
+        detailRanges[detailTab] = b.getAttribute("data-range");
+        detailSig = "";
+        loadDetail();
+      });
+    });
+    var head = $("#si-head");
+    if (head) head.addEventListener("click", function () {
+      serverInfoCollapsed = !serverInfoCollapsed;
+      var body = $("#si-body"), ch = head.querySelector(".si-chevron");
+      if (body) body.style.display = serverInfoCollapsed ? "none" : "";
+      if (ch) ch.textContent = serverInfoCollapsed ? "▸" : "▾";
+    });
+  }
+  function renderDetail(d, row, hist) {
+    CHART_LINES = [];
+    var L = d.latest || {};
+    var hi = d.host_info || {};
+    var isWin = (d.os || "").toLowerCase().indexOf("win") !== -1;
+    $("#detail-name").textContent = d.name || d.agent_id;
+    $("#detail-status").innerHTML = statusBadge(d.status);
+    var sub = [d.last_report_ip, (d.os || "") + (d.arch ? " · " + d.arch : ""),
+               d.agent_version ? "Agent " + d.agent_version : ""].filter(function (x) { return x; });
+    $("#detail-sub").textContent = sub.join("  ·  ");
+    var charts = "";
+    if (detailTab === "all") {
+      // §17 fixed order: CPU, Memory, Swap (if any), Network,
+      // Disk Usage, Disk I/O (if any), Load (Misc).
+      charts = cpuChart(hist) + memChart(hist, hi) + swapChart(hist, hi) +
+        netChart(hist) + diskUsageCharts(hist) + diskIoChart(hist) +
+        loadChart(hist, isWin);
+    } else if (detailTab === "cpu") {
+      charts = cpuChart(hist);
+    } else if (detailTab === "ram") {
+      charts = memChart(hist, hi) + swapChart(hist, hi);
+    } else if (detailTab === "net") {
+      charts = netChart(hist);
+    } else if (detailTab === "disk") {
+      charts = diskUsageCharts(hist) + diskIoChart(hist) +
+        '<section class="card"><h2>' + esc(t("mounts")) + "</h2>" + mountsTable(hist) + "</section>";
+    } else if (detailTab === "misc") {
+      charts = loadChart(hist, isWin) +
+        '<section class="card"><h2>' + esc(t("sec_proc")) + "</h2>" +
+        '<div class="table-wrap"><table><thead><tr><th class="num">' + esc(t("pid")) + "</th><th>" + esc(t("proc_name")) + "</th><th class='num'>" + esc(t("proc_cpu")) + "</th><th class='num'>" + esc(t("proc_mem")) + "</th></tr></thead>" +
+        "<tbody>" + procRows(row) + "</tbody></table></div></section>" +
+        '<section class="card"><h2>' + esc(t("sec_uptime")) + "</h2>" +
+        '<div class="kv">' +
+        "<div><div class='k'>" + esc(t("uptime")) + "</div><div class='v'>" + fmtUptime(L.uptime_sec) + "</div></div>" +
+        "<div><div class='k'>" + esc(t("agent_version")) + "</div><div class='v'>" + esc(d.agent_version || "N/A") + "</div></div>" +
+        "<div><div class='k'>" + esc(t("restart_count")) + "</div><div class='v'>" + (d.restart_count == null ? "N/A" : d.restart_count) + "</div></div>" +
+        "<div><div class='k'>" + esc(t("spool")) + "</div><div class='v'>" + (d.spool_backlog == null ? "N/A" : d.spool_backlog) + "</div></div>" +
+        "</div>" +
+        '<p class="na" style="margin-top:8px">' + esc(t("na_events")) + "</p></section>";
+    }
+    var offlineNote = d.status === "Offline"
+      ? '<p class="na">⚠ ' + esc(t("offline_note")) + " · " + esc(t("last_seen")) + ": " + fmtTime(d.last_report_at) + "</p>"
+      : "";
+    $("#detail-body").innerHTML = offlineNote + serverInfoCard(d, row, hist) +
+      '<div class="tab-bar">' + detailTabsHTML() + "</div>" +
+      '<div class="tab-bar">' + detailRangeHTML() + "</div>" +
+      charts;
+    bindDetailActions(d);
+    bindDetailTabs();
+    wireChartTips(hist);
+    bindChartTips();
+  }
+  function bindDetailActions(d) {
+    $("#btn-restart").addEventListener("click", function () { openConfirm(d); });
+    $("#btn-logs").addEventListener("click", function () { toast(t("coming_soon")); });
+    $("#btn-mute").addEventListener("click", function () { toast(t("mute_note")); });
+    $("#btn-reissue").addEventListener("click", function () { openReissueModal(d.agent_id); });
+    $("#btn-delete-host").addEventListener("click", function () { openDeleteModal(d.agent_id, d.name); });
   }
   function bindDetailActions(d) {
     $("#btn-restart").addEventListener("click", function () { openConfirm(d); });
@@ -1055,3 +1229,4 @@
   window.Argus = { rerender: function () { route(); } };
   document.addEventListener("DOMContentLoaded", init);
 })();
+

@@ -26,9 +26,27 @@ class DiskSample(BaseModel):
     total_gb: float = 0.0
 
 
+class HostInfo(BaseModel):
+    """Static host facts, collected once by the Agent (gopsutil) and sent
+    with every report. All optional: an older Agent sends nothing and
+    the detail page shows N/A instead of invented values."""
+    hostname: str = ""
+    os: str = ""
+    platform: str = ""
+    platform_version: str = ""
+    cpu_model: str = ""
+    cpu_cores: int = 0
+    cpu_threads: int = 0
+    cpu_mhz: float = 0.0
+    mem_total_gb: float = 0.0
+    swap_total_gb: float = 0.0
+
+
 class MetricSample(BaseModel):
     ts: datetime
     cpu_pct: float | None = None
+    cpu_user_pct: float | None = None
+    cpu_system_pct: float | None = None
     mem_pct: float | None = None
     mem_used_gb: float | None = None
     swap_pct: float | None = None
@@ -62,6 +80,7 @@ class ReportBatch(BaseModel):
     # "upgrade_failed:0.2.0". Empty on a normal report.
     upgrade_status: str = ""
     spool_backlog: int = 0
+    host_info: HostInfo | None = None
     points: list[MetricSample] = Field(default_factory=list, max_length=120)
     processes: list[ProcessSample] = Field(default_factory=list, max_length=10)
 

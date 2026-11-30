@@ -108,8 +108,8 @@ async def _lifespan(_app):
 
 
 def _ensure_host_lifecycle_columns():
-    """No Alembic yet: add the Phase 5 lifecycle columns to a pre-existing
-    hosts table. Idempotent; create_all already handles fresh databases."""
+    """No Alembic yet: add columns missing from pre-existing tables.
+    Idempotent; create_all already handles fresh databases."""
     from sqlalchemy import text
     with engine.begin() as conn:
         existing = {row[1] for row in conn.execute(text("PRAGMA table_info(hosts)"))}
@@ -118,8 +118,22 @@ def _ensure_host_lifecycle_columns():
             ("deleted_at", "ALTER TABLE hosts ADD COLUMN deleted_at DATETIME"),
             ("cleanup_confirmed", "ALTER TABLE hosts ADD COLUMN cleanup_confirmed BOOLEAN NOT NULL DEFAULT 0"),
             ("upgrade_status", "ALTER TABLE hosts ADD COLUMN upgrade_status VARCHAR(64) NOT NULL DEFAULT ''"),
+            ("hostname", "ALTER TABLE hosts ADD COLUMN hostname VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("cpu_model", "ALTER TABLE hosts ADD COLUMN cpu_model VARCHAR(128) NOT NULL DEFAULT ''"),
+            ("cpu_cores", "ALTER TABLE hosts ADD COLUMN cpu_cores INTEGER NOT NULL DEFAULT 0"),
+            ("cpu_threads", "ALTER TABLE hosts ADD COLUMN cpu_threads INTEGER NOT NULL DEFAULT 0"),
+            ("cpu_mhz", "ALTER TABLE hosts ADD COLUMN cpu_mhz FLOAT NOT NULL DEFAULT 0"),
+            ("swap_total_gb", "ALTER TABLE hosts ADD COLUMN swap_total_gb FLOAT NOT NULL DEFAULT 0"),
+            ("last_report_ip", "ALTER TABLE hosts ADD COLUMN last_report_ip VARCHAR(64) NOT NULL DEFAULT ''"),
         ):
             if col not in existing:
+                conn.execute(text(ddl))
+        existing_mp = {row[1] for row in conn.execute(text("PRAGMA table_info(metric_points)"))}
+        for col, ddl in (
+            ("cpu_user_pct", "ALTER TABLE metric_points ADD COLUMN cpu_user_pct FLOAT"),
+            ("cpu_system_pct", "ALTER TABLE metric_points ADD COLUMN cpu_system_pct FLOAT"),
+        ):
+            if col not in existing_mp:
                 conn.execute(text(ddl))
 
 
@@ -299,7 +313,8 @@ def _authenticate(host: Host, token: str) -> str | None:
 
 
 @app.post("/api/hosts/{agent_id}/report")
-def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
+def report(agent_id: str, body: ReportBatch, request: Request,
+           db: Session = Depends(get_session),
            x_agent_token: str = Header(default=""),
            x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
@@ -337,7 +352,10 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
             worst = max(point.disks, key=lambda d: d.pct)
         db.add(MetricPoint(
             tenant_id=tenant, host_id=host.id, batch_id=body.batch_id,
-            ts=point.ts, cpu_pct=point.cpu_pct, mem_pct=point.mem_pct,
+            ts=point.ts, cpu_pct=point.cpu_pct,
+            cpu_user_pct=point.cpu_user_pct,
+            cpu_system_pct=point.cpu_system_pct,
+            mem_pct=point.mem_pct,
             mem_used_gb=point.mem_used_gb, swap_pct=point.swap_pct,
             load1=point.load1, load5=point.load5, load15=point.load15,
             steal_pct=point.steal_pct, iowait_pct=point.iowait_pct,
@@ -362,6 +380,21 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
                             name=proc.name, cpu_pct=proc.cpu_pct, mem_mb=proc.mem_mb))
     host.last_report_at = now
     host.agent_version = body.agent_version or host.agent_version
+    # Address this report came from: first X-Forwarded-For hop (our own
+    # nginx sets it), else the direct peer. Shown as the host's IP.
+    xff = request.headers.get("x-forwarded-for", "")
+    host.last_report_ip = (xff.split(",")[0].strip()
+                           if xff else (request.client.host if request.client else "")) or host.last_report_ip
+    # Static host facts (an older Agent sends none; keep the old values).
+    if body.host_info is not None:
+        hi = body.host_info
+        host.hostname = hi.hostname or host.hostname
+        host.cpu_model = hi.cpu_model or host.cpu_model
+        host.cpu_cores = hi.cpu_cores or host.cpu_cores
+        host.cpu_threads = hi.cpu_threads or host.cpu_threads
+        host.cpu_mhz = hi.cpu_mhz or host.cpu_mhz
+        host.mem_total_gb = hi.mem_total_gb or host.mem_total_gb
+        host.swap_total_gb = hi.swap_total_gb or host.swap_total_gb
     # Remember the intervals this host was told to use, so the offline
     # threshold (3 x report interval) follows the global setting.
     host.sample_interval_sec = sample_sec
@@ -494,8 +527,8 @@ def list_hosts(db: Session = Depends(get_session),
     for host in hosts:
         batch_id, points = _latest_batch_points(db, tenant, host.id)
         # Top processes of the latest batch (per-batch snapshot, not
-        # per-sample history): the detail page interpolates these
-        # between two real snapshots, never invents rows.
+        # per-sample history): the detail page shows them as-is and
+        # refreshes only when a new batch arrives, never interpolates.
         procs = []
         if batch_id:
             procs = [{"pid": p.pid, "name": p.name,
@@ -577,6 +610,16 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
         "upgrade_status": host.upgrade_status,
         "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
         "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+        "last_report_ip": host.last_report_ip or None,
+        "host_info": {
+            "hostname": host.hostname or None,
+            "cpu_model": host.cpu_model or None,
+            "cpu_cores": host.cpu_cores or None,
+            "cpu_threads": host.cpu_threads or None,
+            "cpu_mhz": host.cpu_mhz or None,
+            "mem_total_gb": host.mem_total_gb or None,
+            "swap_total_gb": host.swap_total_gb or None,
+        },
         "cpu": {"avg": avg, "max": maximum, "latest": latest,
                 "p95": p95(cpu_values)},
         "latest": {
@@ -590,6 +633,148 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
             "uptime_sec": latest_point.uptime_sec if latest_point else None,
         },
     }
+
+
+# --- history (detail charts) ---
+HISTORY_RANGES = {
+    "1h": 1 * 3600,
+    "3h": 3 * 3600, "6h": 6 * 3600, "12h": 12 * 3600, "24h": 24 * 3600,
+    "72h": 72 * 3600, "7d": 7 * 86400, "15d": 15 * 86400, "30d": 30 * 86400,
+    "3m": 90 * 86400, "6m": 180 * 86400, "1y": 365 * 86400,
+    "3y": 3 * 365 * 86400, "6y": 6 * 365 * 86400,
+}
+MAX_HISTORY_POINTS = 500
+# Every metric the history endpoint serves, in series and in stats.
+HISTORY_METRICS = (
+    "cpu_pct", "cpu_user_pct", "cpu_system_pct", "steal_pct", "iowait_pct",
+    "mem_pct", "mem_used_gb", "swap_pct",
+    "load1", "load5", "load15",
+    "net_rx_mbps", "net_tx_mbps",
+    "disk_pct", "disk_read_mbps", "disk_write_mbps",
+    "ping_ms", "ping_loss_pct",
+)
+
+
+@app.get("/api/hosts/{agent_id}/history")
+def host_history(agent_id: str, range: str = "3h",
+                 db: Session = Depends(get_session),
+                 x_tenant_id: str | None = Header(default=None)):
+    """History series for the detail charts, over real stored points only.
+
+    One bucket per time slice (bucketed averages, never invented points);
+    the bucket count is capped at ~500 so a 6y range stays drawable.
+    Stats (current/avg/max) are computed from the raw points in range,
+    not from the buckets. Buckets with no data simply do not appear, so
+    the frontend leaves a gap instead of bridging a missing stretch."""
+    import math
+    from sqlalchemy import func, text
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    if host.deleted:
+        raise HTTPException(status_code=404, detail="host not found")
+    range_sec = HISTORY_RANGES.get(range)
+    if range_sec is None:
+        raise HTTPException(status_code=400, detail="不支持的时间范围")
+    now = datetime.now(timezone.utc)
+    start = now - timedelta(seconds=range_sec)
+    bucket_sec = max(10, math.ceil(range_sec / MAX_HISTORY_POINTS))
+    cols = ", ".join(f"AVG({m}) AS {m}" for m in HISTORY_METRICS)
+    rows = db.execute(text(
+        "SELECT CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
+        " MIN(ts) AS ts, " + cols +
+        " FROM metric_points WHERE tenant_id = :tenant AND host_id = :host"
+        " AND ts >= :start GROUP BY b ORDER BY b ASC"
+    ), {"bucket": bucket_sec, "tenant": tenant, "host": host.id,
+        "start": start}).mappings().all()
+    points = [{"ts": (r["ts"] + "Z" if isinstance(r["ts"], str) and not r["ts"].endswith("Z") else r["ts"]),
+               **{m: r[m] for m in HISTORY_METRICS}} for r in rows]
+    # Stats from the raw points in range (avg/max), current = last
+    # non-null value per metric (from the most recent points).
+    agg = db.execute(
+        select(*[func.avg(getattr(MetricPoint, m)).label(m + "_avg")
+                 for m in HISTORY_METRICS],
+               *[func.max(getattr(MetricPoint, m)).label(m + "_max")
+                 for m in HISTORY_METRICS])
+        .where(MetricPoint.tenant_id == tenant,
+               MetricPoint.host_id == host.id,
+               MetricPoint.ts >= start)
+    ).one()
+    recent = db.execute(
+        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
+                                  MetricPoint.host_id == host.id,
+                                  MetricPoint.ts >= start)
+        .order_by(MetricPoint.ts.desc(), MetricPoint.id.desc()).limit(200)
+    ).scalars().all()
+    stats = {}
+    for m in HISTORY_METRICS:
+        current = None
+        for p in recent:
+            v = getattr(p, m)
+            if v is not None:
+                current = v
+                break
+        stats[m] = {"current": current,
+                    "avg": getattr(agg, m + "_avg"),
+                    "max": getattr(agg, m + "_max")}
+    # Latest per-mount capacities (latest batch): one row per mount —
+    # the batch stores one DiskPoint per sample, so take the newest
+    # row of each mount, not all of them.
+    mounts = []
+    batch_id, _pts = _latest_batch_points(db, tenant, host.id)
+    if batch_id:
+        seen_mounts: dict = {}
+        for d in db.execute(
+                select(DiskPoint).where(
+                    DiskPoint.tenant_id == tenant,
+                    DiskPoint.host_id == host.id,
+                    DiskPoint.batch_id == batch_id)
+                .order_by(DiskPoint.ts.desc(), DiskPoint.id.desc())
+        ).scalars().all():
+            if d.mount not in seen_mounts:
+                seen_mounts[d.mount] = {"mount": d.mount, "pct": d.pct,
+                                        "used_gb": d.used_gb, "total_gb": d.total_gb}
+        mounts = sorted(seen_mounts.values(), key=lambda m: m["pct"], reverse=True)
+    # Per-mount usage history (one chart per mount): same bucketing as
+    # the main series, stats from the raw DiskPoint rows in range.
+    disk_mounts = []
+    dm_rows = db.execute(text(
+        "SELECT mount,"
+        " CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
+        " MIN(ts) AS ts, AVG(pct) AS pct"
+        " FROM disk_points WHERE tenant_id = :tenant AND host_id = :host"
+        " AND ts >= :start GROUP BY mount, b ORDER BY mount, b ASC"
+    ), {"bucket": bucket_sec, "tenant": tenant, "host": host.id,
+        "start": start}).mappings().all()
+    by_mount: dict = {}
+    for r in dm_rows:
+        by_mount.setdefault(r["mount"], []).append({
+            "ts": (r["ts"] + "Z" if isinstance(r["ts"], str) and not r["ts"].endswith("Z") else r["ts"]),
+            "pct": r["pct"]})
+    for mount, pts in by_mount.items():
+        agg_m = db.execute(
+            select(func.avg(DiskPoint.pct).label("avg"),
+                   func.max(DiskPoint.pct).label("max"))
+            .where(DiskPoint.tenant_id == tenant,
+                   DiskPoint.host_id == host.id,
+                   DiskPoint.mount == mount,
+                   DiskPoint.ts >= start)
+        ).one()
+        last_m = db.execute(
+            select(DiskPoint).where(DiskPoint.tenant_id == tenant,
+                                    DiskPoint.host_id == host.id,
+                                    DiskPoint.mount == mount,
+                                    DiskPoint.ts >= start)
+            .order_by(DiskPoint.ts.desc(), DiskPoint.id.desc()).limit(1)
+        ).scalars().first()
+        disk_mounts.append({
+            "mount": mount, "points": pts,
+            "stats": {"current": last_m.pct if last_m else None,
+                      "avg": agg_m.avg, "max": agg_m.max},
+        })
+    return {"agent_id": host.agent_id, "range": range,
+            "from": start.isoformat(), "to": now.isoformat(),
+            "bucket_sec": bucket_sec, "points": points,
+            "stats": stats, "mounts": mounts, "disk_mounts": disk_mounts}
 
 
 # --- 静态托管：API 路由之后、静态挂载之前注册，勿调顺序 ---

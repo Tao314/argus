@@ -1,0 +1,146 @@
+"""History endpoint: range filtering, bucket downsampling (<=500),
+stats from raw points, Server Info fields from host_info."""
+import os
+import tempfile
+from datetime import datetime, timedelta, timezone
+
+os.environ["ARGUS_DB_URL"] = "sqlite:///" + tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from server.app import app  # noqa: E402
+from server.db import Base, engine  # noqa: E402
+
+Base.metadata.create_all(bind=engine)
+client = TestClient(app)
+NOW = datetime.now(timezone.utc)
+
+
+def _register(name="vps-hist"):
+    r = client.post("/api/hosts", json={"name": name, "os": "Linux", "arch": "x86_64",
+                                        "cpu_cores": 4, "mem_total_gb": 8.0,
+                                        "metric_scope": "host"})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _report(agent_id, token, batch_id, points, host_info=None):
+    body = {"batch_id": batch_id, "agent_version": "0.1.0",
+            "points": points, "processes": []}
+    if host_info is not None:
+        body["host_info"] = host_info
+    return client.post(f"/api/hosts/{agent_id}/report", json=body,
+                       headers={"X-Agent-Token": token})
+
+
+def _pts(start, step_sec, count, cpu0=10.0):
+    return [{"ts": (start + timedelta(seconds=i * step_sec)).isoformat(),
+             "cpu_pct": cpu0 + i, "cpu_user_pct": 5.0 + i,
+             "cpu_system_pct": 2.0, "mem_pct": 50.0,
+             "load1": 0.5, "net_rx_mbps": 1.0, "net_tx_mbps": 0.5,
+             "disks": [{"mount": "/", "pct": 30.0, "used_gb": 24.0,
+                        "total_gb": 80.0}]}
+            for i in range(count)]
+
+
+def test_history_range_filter_and_stats():
+    reg = _register("vps-hist-1")
+    token = reg["bootstrap_token"]
+    # 16 points over the last 2.5 h, 10 min apart, cpu 10..25.
+    start = NOW - timedelta(hours=2, minutes=30)
+    r = _report(reg["agent_id"], token, "h1", _pts(start, 600, 16))
+    assert r.status_code == 200, r.text
+    h3 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h")
+    assert h3.status_code == 200, h3.text
+    d3 = h3.json()
+    assert d3["range"] == "3h"
+    assert len(d3["points"]) == 16  # no bucketing needed at this size
+    st = d3["stats"]["cpu_pct"]
+    assert st["current"] == 25.0  # last point in range
+    assert st["max"] == 25.0
+    assert abs(st["avg"] - 17.5) < 1e-9  # mean of 10..25
+    # 1h range: only the last 6 points (within the last hour).
+    h1 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=1h")
+    d1 = h1.json()
+    assert len(d1["points"]) == 6
+    assert d1["stats"]["cpu_pct"]["current"] == 25.0
+    assert d1["stats"]["cpu_pct"]["max"] == 25.0
+    assert abs(d1["stats"]["cpu_pct"]["avg"] - 22.5) < 1e-9  # mean of 20..25
+    # Mounts come from the latest batch: one row per mount, even though
+    # the batch stores one DiskPoint per sample.
+    assert d3["mounts"] and d3["mounts"][0]["mount"] == "/"
+    assert len(d3["mounts"]) == 1
+
+
+def test_history_downsamples_to_500():
+    reg = _register("vps-hist-2")
+    token = reg["bootstrap_token"]
+    # 1200 points over 3h (10 batches x 120), 9 s apart.
+    start = NOW - timedelta(hours=3)
+    token = reg["bootstrap_token"]
+    for b in range(10):
+        pts = _pts(start + timedelta(seconds=b * 120 * 9), 9, 120, cpu0=20.0)
+        r = _report(reg["agent_id"], token, f"ds{b}", pts)
+        assert r.status_code == 200, r.text
+        # First report consumes the bootstrap token and issues the
+        # persistent agent token; later batches must use it.
+        if r.json().get("agent_token"):
+            token = r.json()["agent_token"]
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    assert len(d["points"]) <= 500
+    assert d["bucket_sec"] >= 10
+    # Stats still come from the raw points, not the buckets.
+    assert d["stats"]["cpu_pct"]["max"] == 139.0  # 20 + 119
+    assert d["stats"]["cpu_pct"]["current"] == 139.0
+
+
+def test_history_errors_and_empty():
+    reg = _register("vps-hist-3")
+    assert client.get(f"/api/hosts/{reg['agent_id']}/history?range=9h").status_code == 400
+    assert client.get("/api/hosts/agt_nope/history").status_code == 404
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history").json()
+    assert d["points"] == []
+    assert d["stats"]["cpu_pct"] == {"current": None, "avg": None, "max": None}
+    assert d["mounts"] == []
+
+
+def test_history_disk_mounts_per_mount():
+    reg = _register("vps-hist-5")
+    token = reg["bootstrap_token"]
+    # Two mounts, 8 points over the last 2h.
+    pts = []
+    for i in range(8):
+        pts.append({"ts": (NOW - timedelta(hours=2) + timedelta(minutes=15 * i)).isoformat(),
+                    "cpu_pct": 10.0, "mem_pct": 50.0,
+                    "disks": [{"mount": "/", "pct": 30.0 + i, "used_gb": 24.0, "total_gb": 80.0},
+                              {"mount": "/data", "pct": 60.0 + i, "used_gb": 300.0, "total_gb": 500.0}]})
+    r = _report(reg["agent_id"], token, "dm1", pts)
+    assert r.status_code == 200, r.text
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    assert {m["mount"] for m in d["disk_mounts"]} == {"/", "/data"}
+    root = [m for m in d["disk_mounts"] if m["mount"] == "/"][0]
+    assert len(root["points"]) == 8
+    assert root["stats"]["current"] == 37.0
+    assert root["stats"]["max"] == 37.0
+    assert abs(root["stats"]["avg"] - 33.5) < 1e-9
+
+
+def test_host_info_and_ip_in_detail():
+    reg = _register("vps-hist-4")
+    hi = {"hostname": "web-01", "os": "linux", "platform": "debian",
+          "platform_version": "13", "cpu_model": "Intel Xeon",
+          "cpu_cores": 4, "cpu_threads": 8, "cpu_mhz": 2500.0,
+          "mem_total_gb": 16.0, "swap_total_gb": 2.0}
+    r = _report(reg["agent_id"], reg["bootstrap_token"], "hi1",
+                _pts(NOW - timedelta(minutes=5), 10, 2), host_info=hi)
+    assert r.status_code == 200, r.text
+    d = client.get(f"/api/hosts/{reg['agent_id']}").json()
+    assert d["host_info"]["hostname"] == "web-01"
+    assert d["host_info"]["cpu_model"] == "Intel Xeon"
+    assert d["host_info"]["cpu_cores"] == 4
+    assert d["host_info"]["cpu_threads"] == 8
+    assert d["host_info"]["cpu_mhz"] == 2500.0
+    assert d["host_info"]["mem_total_gb"] == 16.0
+    assert d["host_info"]["swap_total_gb"] == 2.0
+    # TestClient's peer address is recorded as the report IP.
+    assert d["last_report_ip"]

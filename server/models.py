@@ -27,6 +27,17 @@ class Host(Base):
     mem_total_gb: Mapped[float] = mapped_column(Float, default=0.0)
     # 'host' = real machine, 'container' = container-local metrics only.
     metric_scope: Mapped[str] = mapped_column(String(16), default="host")
+    # Static host facts from the Agent's host_info (updated on every
+    # report; empty = an older Agent that does not send them yet).
+    hostname: Mapped[str] = mapped_column(String(128), default="")
+    cpu_model: Mapped[str] = mapped_column(String(128), default="")
+    cpu_cores: Mapped[int] = mapped_column(Integer, default=0)
+    cpu_threads: Mapped[int] = mapped_column(Integer, default=0)
+    cpu_mhz: Mapped[float] = mapped_column(Float, default=0.0)
+    swap_total_gb: Mapped[float] = mapped_column(Float, default=0.0)
+    # Address the last report came from (first X-Forwarded-For hop, else
+    # the direct peer): the "IP" shown in Server Info.
+    last_report_ip: Mapped[str] = mapped_column(String(64), default="")
     bootstrap_token_hash: Mapped[str] = mapped_column(String(64), default="")
     bootstrap_used: Mapped[bool] = mapped_column(Boolean, default=False)
     agent_token_hash: Mapped[str] = mapped_column(String(64), default="")
@@ -69,6 +80,8 @@ class MetricPoint(Base):
     batch_id: Mapped[str] = mapped_column(String(64), index=True)
     ts: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     cpu_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cpu_user_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
+    cpu_system_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     mem_pct: Mapped[float | None] = mapped_column(Float, nullable=True)
     mem_used_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
     swap_pct: Mapped[float | None] = mapped_column(Float, nullable=True)

@@ -21,6 +21,8 @@ import (
 type metricSample struct {
 	TS            time.Time    `json:"ts"`
 	CPU           *float64     `json:"cpu_pct,omitempty"`
+	CPUUser       *float64     `json:"cpu_user_pct,omitempty"`
+	CPUSystem     *float64     `json:"cpu_system_pct,omitempty"`
 	Mem           *float64     `json:"mem_pct,omitempty"`
 	MemUsedGB     *float64     `json:"mem_used_gb,omitempty"`
 	Swap          *float64     `json:"swap_pct,omitempty"`
@@ -55,6 +57,11 @@ type collector struct {
 	lastNetRx, lastNetTx        uint64
 	lastDiskRead, lastDiskWrite uint64
 	lastSampleAt                time.Time
+	// Previous cpu.Times snapshot: User/System/Steal/IOWait are
+	// per-interval deltas, so the first sample has no delta to
+	// report and leaves them nil (never a faked 0).
+	lastTimes    cpu.TimesStat
+	hasLastTimes bool
 }
 
 func newCollector() *collector { return &collector{} }
@@ -104,12 +111,25 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 		if len(times) == 0 {
 			return nil
 		}
-		total := times[0].User + times[0].System + times[0].Idle + times[0].Nice +
-			times[0].Iowait + times[0].Irq + times[0].Softirq + times[0].Steal
-		if total > 0 {
-			s.Steal = f64(times[0].Steal / total * 100)
-			s.IOWait = f64(times[0].Iowait / total * 100)
+		cur := times[0]
+		total := func(t cpu.TimesStat) float64 {
+			return t.User + t.System + t.Idle + t.Nice +
+				t.Iowait + t.Irq + t.Softirq + t.Steal
 		}
+		if c.hasLastTimes {
+			// Per-interval shares from the deltas since the last
+			// sample: the cumulative totals alone would be a
+			// lifetime average that barely moves.
+			dTotal := total(cur) - total(c.lastTimes)
+			if dTotal > 0 {
+				s.Steal = f64((cur.Steal - c.lastTimes.Steal) / dTotal * 100)
+				s.IOWait = f64((cur.Iowait - c.lastTimes.Iowait) / dTotal * 100)
+				s.CPUUser = f64((cur.User - c.lastTimes.User) / dTotal * 100)
+				s.CPUSystem = f64((cur.System - c.lastTimes.System) / dTotal * 100)
+			}
+		}
+		c.lastTimes = cur
+		c.hasLastTimes = true
 		return nil
 	})
 	c.run(&failed, "memory", func() error {

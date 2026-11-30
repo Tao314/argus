@@ -13,7 +13,7 @@ param(
     [string]$Token = $env:ARGUS_AGENT_TOKEN
 )
 $ErrorActionPreference = "Stop"
-$Version = if ($env:ARGUS_VERSION) { $env:ARGUS_VERSION } else { "0.1.0" }
+$Version = if ($env:ARGUS_VERSION) { $env:ARGUS_VERSION } else { "0.1.1" }
 $ReleaseBase = "https://github.com/Tao314/argus/releases/download"
 
 if (-not $Centre) { throw "缺少中心地址：请用 -Centre 参数或 ARGUS_CENTRE_URL 环境变量提供（不内置默认域名）。" }

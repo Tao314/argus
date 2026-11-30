@@ -20,6 +20,10 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/host"
+	"github.com/shirou/gopsutil/v4/mem"
 )
 
 var version = "0.1.0" // set with -ldflags "-X main.version=x.y.z" at release time
@@ -129,12 +133,55 @@ func newBatchID() string {
 	return fmt.Sprintf("b_%d_%s", time.Now().Unix(), hex.EncodeToString(b))
 }
 
+// hostInfo mirrors server/schemas.py HostInfo: static facts about the
+// machine, collected once at startup and sent with every report so the
+// centre's Server Info is real data, never invented. A failure leaves
+// the fields empty (the centre shows N/A); it never blocks reporting.
+type hostInfo struct {
+	Hostname        string  `json:"hostname,omitempty"`
+	OS              string  `json:"os,omitempty"`
+	Platform        string  `json:"platform,omitempty"`
+	PlatformVersion string  `json:"platform_version,omitempty"`
+	CPUModel        string  `json:"cpu_model,omitempty"`
+	CPUCores        int     `json:"cpu_cores,omitempty"`
+	CPUThreads      int     `json:"cpu_threads,omitempty"`
+	CPUMhz          float64 `json:"cpu_mhz,omitempty"`
+	MemTotalGB      float64 `json:"mem_total_gb,omitempty"`
+	SwapTotalGB     float64 `json:"swap_total_gb,omitempty"`
+}
+
+func collectHostInfo() hostInfo {
+	var hi hostInfo
+	if info, err := host.Info(); err == nil {
+		hi.Hostname = info.Hostname
+		hi.OS = info.OS
+		hi.Platform = info.Platform
+		hi.PlatformVersion = info.PlatformVersion
+	}
+	if infos, err := cpu.Info(); err == nil && len(infos) > 0 {
+		hi.CPUModel = infos[0].ModelName
+		hi.CPUCores = int(infos[0].Cores)
+		hi.CPUMhz = infos[0].Mhz
+	}
+	if n, err := cpu.Counts(true); err == nil {
+		hi.CPUThreads = n
+	}
+	if vm, err := mem.VirtualMemory(); err == nil {
+		hi.MemTotalGB = float64(vm.Total) / 1e9
+	}
+	if sw, err := mem.SwapMemory(); err == nil {
+		hi.SwapTotalGB = float64(sw.Total) / 1e9
+	}
+	return hi
+}
+
 // reportBatch mirrors server/schemas.py ReportBatch.
 type reportBatch struct {
 	BatchID       string          `json:"batch_id"`
 	AgentVersion  string          `json:"agent_version"`
 	RestartCount  int             `json:"restart_count"`
 	SpoolBacklog  int             `json:"spool_backlog"`
+	HostInfo      hostInfo        `json:"host_info,omitempty"`
 	Points        []metricSample  `json:"points"`
 	Processes     []processSample `json:"processes"`
 	FailedModules []string        `json:"failed_modules,omitempty"`
@@ -282,6 +329,7 @@ func main() {
 	spool.prune(2 * time.Hour)
 
 	collector := newCollector()
+	hi := collectHostInfo()
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
@@ -322,6 +370,7 @@ func main() {
 			AgentVersion:  version,
 			RestartCount:  state.RestartCount,
 			SpoolBacklog:  spool.count(),
+			HostInfo:      hi,
 			Points:        points,
 			Processes:     lastProcesses,
 			FailedModules: failed,

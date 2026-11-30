@@ -86,5 +86,5 @@ def test_overview_offline_first_and_worst_disk():
 
 
 def test_version_and_health():
-    assert client.get("/api/version").json() == {"version": "0.1.0"}
+    assert client.get("/api/version").json() == {"version": "0.1.1"}
     assert client.get("/health").json() == {"ok": True}

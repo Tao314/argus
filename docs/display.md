@@ -19,7 +19,7 @@
 ## 详情页：8 个区，纵向分区、可折叠
 A. Header：机器名、OS/架构、状态、Last Report、Agent 版本、硬件、未恢复事件数；操作只放 3 个：重启 Agent、查看日志、静默告警（重启要二次确认，说明只重启 Agent 不重启整机）
 B. 当前资源摘要：2×2 / 2×3 小卡，CPU、内存、磁盘（最危险挂载点）、网络、Load、Ping、Swap、Agent
-C. CPU / Load：CPU 数字 + 进度条 + 曲线（1h/24h/7d，默认 1h）；Load 1/5/15 只用数字 + 曲线，不用进度条（不是百分比）；Steal、IOWait 各数字 + 曲线
+C. CPU / Load：CPU 数字 + 进度条 + 曲线（时间范围 3h–6y，默认 24h，各标签记住各自最后选中的范围）；Load 1/5/15 只用数字 + 曲线，不用进度条（不是百分比）；Steal、IOWait 各数字 + 曲线
 D. Memory / Swap：内存数字 + 进度条 + 曲线，同时给 Used/Available/Total（GB 别只给 %）；Swap 单独，不和内存合并
 E. Disk / I/O：容量每挂载点一行（挂载点、总量、已用、可用、%、进度条），按 Critical > Warning > 使用率降序；I/O 用 Read/Write 两条曲线，先总体再分设备折叠
 F. Network / Ping：总体 RX/TX 数字 + 两条曲线；网卡表按活动流量排，默认隐藏 lo，点网卡看该卡曲线；出站 Ping（Latency/Loss + 曲线）与外部 Probe Ping 分开标，不能共用一个标签
@@ -30,11 +30,11 @@ H. Uptime / Agent / Events：Host Uptime、Agent Connectivity、External Check �
 HTTP/HTTPS、Ping、TCP、DNS 各给状态、响应时间、曲线、Down/Recovery 时间线；另有 24h 状态时间条；v1.0 只有 1 个 Probe，不做多节点地图。
 
 ## 动静结合（核心）
-- 动：当前数字、进度条、状态灯、Last Report、Top N、检查状态、Agent 状态；只让这些动，别满屏闪
-- 静：历史曲线、Avg/Max、阈值线、告警/重启/Agent 时间线、Check 历史
+- 动：总览卡片的当前数字、进度条、状态灯、Last Report、Top N、检查状态、Agent 状态（总览 1 秒插值显示）；只让这些动，别满屏闪
+- 静：详情页历史曲线、Avg/Max、阈值线、告警/重启/Agent 时间线、Check 历史——详情页不跳动，曲线只画真实历史点
+- 详情页结构（ChatGPT 方案 ~/workspace/argus-detail-design.md，2026-11-30）：Server Info 单卡四组（运行状态/系统信息/CPU 信息/资源配置，默认展开可折叠）→ All/CPU/RAM/Net/Disk/Misc 标签 → 时间范围 3h/6h/12h/24h/72h/7d/15d/30d/3m/6m/1y/3y/6y（默认 24h，各标签记住各自范围）→ 历史曲线（多曲线用紧凑统计表，单曲线用 Current/Average/Max 三列；缺失断线不补零；离线保留历史、不灰化整页）；All 标签顺序：CPU、Memory、Swap、Network、Disk Usage、Disk I/O、Load
 - 每个指标区都是“上面当前值、下面历史图”；总览是动为主、历史为辅
-- 回放统一时间轴：数字、进度条、曲线游标用同一个时间点；两个真实点之间 1 秒插值一跳，一批播完接下一批，延迟超一批跳最新，断线 <2 分钟补播、>2 分钟跳最新
-- 历史范围全页共享 1h / 24h / 7d，默认 1h，切换一次全图都切；每指标最多 Current / Avg / Max，且必须跟当前范围一致；p95 只放历史统计区，不跟回放跳，v1.0 不必全指标都给，P1 再扩
+- 每指标最多 Current / Avg / Max，且必须跟当前范围一致；p95 只放历史统计区，不跟回放跳，v1.0 不必全指标都给，P1 再扩
 - 阈值线只画当前生效的告警阈值（Warning 黄虚线、Critical 红虚线），没规则的不画假线；曲线上标事件：红 Critical、黄 Warning、灰运维、绿 Recovery，点标记能看事件名/时间/持续/触发值/阈值/恢复值，点时间线能定位到当时曲线
 
 ## 缺失指标
