@@ -74,32 +74,29 @@
     <div class="page-head">
       <h1 data-i18n="overview_title">总览</h1>
       <span class="live-ind"><i>●</i> Live</span>
-      <button class="btn btn-secondary btn-sm" id="btn-refresh" data-i18n="refresh">刷新</button>
-      <button class="btn btn-secondary btn-sm" id="btn-show-deleted" data-i18n="show_deleted">显示已删除</button>
-      <button class="btn btn-primary" id="btn-add-server" data-i18n="add_server">添加服务器</button>
     </div>
     <div class="stat-cards">
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-total">▤</i><span data-i18n="total_hosts">机器总数</span></span>
+        <span class="sc-label"><i class="sc-ico sc-total">▤</i><b class="sc-count" id="stat-total-lbl">0</b><span class="sc-text" data-i18n="total_hosts">台总机器</span></span>
         <b class="sc-num" id="stat-total">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-ok">●</i><span data-i18n="status_normal">正常</span></span>
+        <span class="sc-label"><i class="sc-ico sc-ok">●</i><b class="sc-count" id="stat-normal-lbl">0</b><span class="sc-text" data-i18n="status_normal">正常</span></span>
         <b class="sc-num sc-ok" id="stat-normal">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-warn">▲</i><span data-i18n="status_warning">警告</span></span>
+        <span class="sc-label"><i class="sc-ico sc-warn">⚠</i><b class="sc-count" id="stat-warning-lbl">0</b><span class="sc-text" data-i18n="status_warning">警告</span></span>
         <b class="sc-num sc-warn" id="stat-warning">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-crit">✖</i><span data-i18n="stat_abnormal">异常</span></span>
+        <span class="sc-label"><i class="sc-ico sc-crit">⚠</i><b class="sc-count" id="stat-abnormal-lbl">0</b><span class="sc-text" data-i18n="stat_abnormal">异常</span></span>
         <b class="sc-num sc-crit" id="stat-abnormal">0</b>
-        <span class="sc-sub" id="stat-abnormal-sub"></span>
       </div>
     </div>
     <div class="hosts-head">
       <h2><span data-i18n="servers">服务器</span> (<span id="hosts-count">0</span>)</h2>
-      <span class="muted" data-i18n="overview_hint">异常优先 · 实时更新</span>
+      <span class="muted" id="overview-hint" data-i18n="overview_hint">异常优先 · 实时更新</span>
+      <span class="muted" id="deleted-hint" style="display:none" data-i18n="deleted_view_hint">已删除视图，在设置中切换回正常视图</span>
     </div>
     <div class="hosts-grid" id="hosts-grid"></div>
   </section>
@@ -118,6 +115,16 @@
   <!-- 设置 -->
   <section id="view-settings" style="display:none">
     <div class="page-head"><h1 data-i18n="settings_title">设置</h1></div>
+    <div class="card">
+      <h2 data-i18n="add_server">添加服务器</h2>
+      <p class="na" data-i18n="settings_add_server_hint">填写名称后生成安装命令，在目标机器上执行即可完成添加。</p>
+      <button class="btn btn-primary" id="btn-add-server-settings" data-i18n="add_server">添加服务器</button>
+    </div>
+    <div class="card">
+      <h2 data-i18n="settings_deleted">已删除服务器</h2>
+      <p class="na" data-i18n="settings_deleted_hint">查看已删除的机器，或切换回正常视图。</p>
+      <button class="btn btn-secondary" id="btn-show-deleted-settings" data-i18n="show_deleted">显示已删除</button>
+    </div>
     <div class="card">
       <h2 data-i18n="settings_lang">语言</h2>
       <span class="selector" id="lang-sel">

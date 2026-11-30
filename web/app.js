@@ -378,10 +378,17 @@
     $("#stat-normal").textContent = counts.Normal;
     $("#stat-warning").textContent = counts.Warning;
     // Fourth stat card is "abnormal" (Critical + Offline), so the four
-    // cards always add up to the total; the split is spelled out below.
+    // cards always add up to the total. Design mockup: the label row
+    // carries the count too ("10 台总机器"), the big number below
+    // repeats it, and there is no sub-row.
     $("#stat-abnormal").textContent = counts.Critical + counts.Offline;
-    $("#stat-abnormal-sub").textContent =
-      t("status_critical") + " " + counts.Critical + " · " + t("status_offline") + " " + counts.Offline;
+    $("#stat-total-lbl").textContent = hosts.length;
+    $("#stat-normal-lbl").textContent = counts.Normal;
+    $("#stat-warning-lbl").textContent = counts.Warning;
+    $("#stat-abnormal-lbl").textContent = counts.Critical + counts.Offline;
+    var oh = $("#overview-hint"), dh = $("#deleted-hint");
+    if (oh) oh.style.display = deletedView ? "none" : "";
+    if (dh) dh.style.display = deletedView ? "" : "none";
     var hc = $("#hosts-count");
     if (hc) hc.textContent = hosts.length;
     var grid = $("#hosts-grid");
@@ -446,6 +453,10 @@
         '<span class="hf-item">' + esc(t("load")) + ' <span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
         '<span data-field="load5">' + fmtNum(h.load5) + "</span> / " +
         '<span data-field="load15">' + fmtNum(h.load15) + "</span></span>" +
+        // Uptime starts a new footer line on mobile: the first line
+        // (network + Load) was crowded while the second line held only
+        // the Agent item. Desktop keeps the single-line footer.
+        '<span class="hf-break"></span>' +
         '<span class="hf-item">' + esc(t("uptime")) + ' <span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></span>" +
         '<span class="hf-item">Agent <span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' +
         esc(fmtRel(h.last_report_at)) + "</span></span>" +
@@ -616,7 +627,7 @@
   var DETAIL_TABS = ["all", "cpu", "ram", "net", "disk", "misc"];
   var RANGES = ["3h", "6h", "12h", "24h", "72h", "7d", "15d", "30d", "3m", "6m", "1y", "3y", "6y"];
   var detailRanges = { all: "24h", cpu: "24h", ram: "24h", net: "24h", disk: "24h", misc: "24h" };
-  var serverInfoCollapsed = false;
+  var serverInfoCollapsed = true;
   function detailRange() { return detailRanges[detailTab] || "24h"; }
   // §18 unified chart palette (muted, Argus palette A family).
   var CHART_COLORS = {
@@ -662,26 +673,59 @@
   }
   // Disk I/O is stored in Mbps (megabits); the design shows MB/s.
   function fmtMBps(v) { return v == null ? "N/A" : fmtNum(v / 8, " MB/s"); }
+  // Nice ceiling for axis tops: 1/1.5/2/2.5/3/4/5/6/8/10 x power of 10.
+  function niceCeil(x) {
+    if (!(x > 0)) return 1;
+    var exp = Math.floor(Math.log10(x));
+    var f = x / Math.pow(10, exp);
+    var nf = f <= 1 ? 1 : f <= 1.5 ? 1.5 : f <= 2 ? 2 : f <= 2.5 ? 2.5 :
+      f <= 3 ? 3 : f <= 4 ? 4 : f <= 5 ? 5 : f <= 6 ? 6 : f <= 8 ? 8 : 10;
+    return nf * Math.pow(10, exp);
+  }
   // SVG history chart: one polyline per line, nulls break the line
-  // (a missing stretch is a gap, never bridged). Percent charts are
-  // fixed 0–100%; everything else scales 0..max. viewBox 600x200.
+  // (a missing stretch is a gap, never bridged), light area fill under
+  // each line. The Y axis auto-scales to the data: top = nice ceiling
+  // of the 99th percentile with headroom, so a single spike (one 95%
+  // CPU sample among 0–5% values) is clamped at the top edge instead
+  // of squashing the rest flat — the true max stays in the stats table
+  // below. A leading stretch with no data at all is shaded and
+  // labelled, never silently empty. viewBox 600x200.
   function chartSVG(hist, lines, fmtVal, pct) {
     var pts = (hist && hist.points) || [];
     if (!pts.length) return "";
     var from = new Date(hist.from).getTime(), to = new Date(hist.to).getTime();
     if (!(to > from)) return "";
-    var max = 0, anyData = false;
+    var vals = [];
     lines.forEach(function (ln) {
       pts.forEach(function (p) {
-        if (p[ln.key] != null) { anyData = true; if (p[ln.key] > max) max = p[ln.key]; }
+        if (p[ln.key] != null) vals.push(p[ln.key]);
       });
     });
-    if (!anyData) return "";
-    var top = pct ? 100 : Math.max(1, max * 1.1);
+    if (!vals.length) return "";
+    vals.sort(function (a, b) { return a - b; });
+    var p99 = vals[Math.min(vals.length - 1, Math.floor(0.99 * (vals.length - 1)))];
+    var max = vals[vals.length - 1];
+    var top = niceCeil(Math.max(p99 * 1.15, max * 0.05));
+    if (pct) top = Math.min(100, Math.max(5, top));
     function X(ts) { return CHART_PL + (new Date(ts).getTime() - from) / (to - from) * (CHART_W - CHART_PL - CHART_PR); }
-    function Y(v) { return CHART_PT + (1 - v / top) * (CHART_H - CHART_PT - CHART_PB); }
-    var ticks = pct ? [0, 25, 50, 75, 100] : [0, top / 3, 2 * top / 3, top];
+    function Y(v) {
+      v = Math.max(0, Math.min(v, top));
+      return CHART_PT + (1 - v / top) * (CHART_H - CHART_PT - CHART_PB);
+    }
+    var ticks = [0, top / 3, 2 * top / 3, top];
     var out = '<svg class="chart-svg" viewBox="0 0 ' + CHART_W + " " + CHART_H + '" preserveAspectRatio="none">';
+    // Leading no-data stretch: shade it and label it, so an empty
+    // left side reads as "no data yet", not a broken chart.
+    var firstTs = new Date(pts[0].ts).getTime();
+    if (firstTs - from > (to - from) * 0.05) {
+      var gx1 = X(pts[0].ts);
+      if (gx1 - CHART_PL > 8) {
+        out += '<rect x="' + CHART_PL + '" y="' + CHART_PT + '" width="' + (gx1 - CHART_PL).toFixed(1) + '" height="' + (CHART_H - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
+        if (gx1 - CHART_PL > 70) {
+          out += '<text x="' + ((CHART_PL + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(t("no_data")) + '</text>';
+        }
+      }
+    }
     ticks.forEach(function (tv) {
       var y = Y(tv);
       out += '<line x1="' + CHART_PL + '" y1="' + y.toFixed(1) + '" x2="' + (CHART_W - CHART_PR) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
@@ -689,22 +733,33 @@
     });
     [0, 1 / 3, 2 / 3, 1].forEach(function (f) {
       var ts = new Date(from + f * (to - from)).toISOString();
-      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (CHART_H - 6) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
+      var anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
+      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (CHART_H - 6) + '" text-anchor="' + anchor + '" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
     });
+    // Area fills first (all lines), then the lines themselves on top,
+    // so overlapping fills never cover a line.
+    var fills = "", strokes = "";
+    var baseY = Y(0).toFixed(1);
     lines.forEach(function (ln) {
-      var run = [];
+      var run = [], firstX = 0, lastX = 0;
       function flush() {
-        if (run.length > 1) out += '<polyline points="' + run.join(" ") + '" fill="none" stroke="' + ln.color + '" stroke-width="2"/>';
-        else if (run.length === 1) out += '<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="' + ln.color + '"/>';
+        if (run.length > 1) {
+          fills += '<polygon points="' + run.join(" ") + " " + lastX + "," + baseY + " " + firstX + "," + baseY + '" fill="' + ln.color + '" fill-opacity="0.10" stroke="none"/>';
+          strokes += '<polyline points="' + run.join(" ") + '" fill="none" stroke="' + ln.color + '" stroke-width="2"/>';
+        } else if (run.length === 1) strokes += '<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="' + ln.color + '"/>';
         run = [];
       }
       pts.forEach(function (p) {
         var v = p[ln.key];
         if (v == null) { flush(); return; }
-        run.push(X(p.ts).toFixed(1) + "," + Y(v).toFixed(1));
+        var x = X(p.ts).toFixed(1);
+        if (!run.length) firstX = x;
+        lastX = x;
+        run.push(x + "," + Y(v).toFixed(1));
       });
       flush();
     });
+    out += fills + strokes;
     out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (CHART_H - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
     return out;
   }
@@ -989,7 +1044,7 @@
     }).join("");
   }
   // Server Info (§4): one card, four groups, label above value,
-  // expanded by default, collapsible via the header. Values are the
+  // collapsed by default, expand via the header. Values are the
   // Agent's real reported fields; anything unknown shows N/A, except
   // MHz which is hidden when unknown. Offline keeps last-known info
   // and does not grey the page.
@@ -1270,7 +1325,10 @@
     } else if (addState.step === 2) {
       addState.step = 3; renderAddStep(back);
     } else {
-      back.remove(); loadOverview();
+      back.remove();
+      // The modal is opened from Settings now: finish on the overview
+      // so the new host is visible. (From anywhere else, just reload.)
+      if (currentView === "settings") { go("#/overview"); } else { loadOverview(); }
     }
   }
   function copyText(text) {
@@ -1305,6 +1363,8 @@
     $("#set-dedup").value = s.dedup_min;
     $("#set-rate-min").value = s.rate_per_min;
     $("#set-rate-hour").value = s.rate_per_hour;
+    var sd = $("#btn-show-deleted-settings");
+    if (sd) sd.textContent = t(showDeleted ? "hide_deleted" : "show_deleted");
     api("/api/settings/intervals").then(function (iv) {
       $("#set-sample").value = iv.sample_interval_sec;
       $("#set-report").value = iv.report_interval_sec;
@@ -1329,6 +1389,16 @@
     }).catch(function () { /* keep topbar email */ });
   }
   function bindSettings() {
+    // Add-server lives here now (moved off the overview header): the
+    // same 3-step modal, opened from Settings.
+    $("#btn-add-server-settings").addEventListener("click", openAddModal);
+    // The show-deleted switch lives here too: flip the flag and jump
+    // to the overview so the user sees the result right away.
+    $("#btn-show-deleted-settings").addEventListener("click", function () {
+      showDeleted = !showDeleted;
+      $("#btn-show-deleted-settings").textContent = t(showDeleted ? "hide_deleted" : "show_deleted");
+      go("#/overview");
+    });
     $all("#lang-sel button").forEach(function (b) {
       b.addEventListener("click", function () {
         window.I18N.setLang(b.getAttribute("data-lang"));
@@ -1363,13 +1433,6 @@
     window.I18N.applyI18n();
     bindAuth();
     bindSettings();
-    $("#btn-add-server").addEventListener("click", openAddModal);
-    $("#btn-refresh").addEventListener("click", loadOverview);
-    $("#btn-show-deleted").addEventListener("click", function () {
-      showDeleted = !showDeleted;
-      $("#btn-show-deleted").textContent = t(showDeleted ? "hide_deleted" : "show_deleted");
-      loadOverview();
-    });
     $("#btn-back").addEventListener("click", function () { go("#/overview"); });
     $("#nav-overview").addEventListener("click", function () { go("#/overview"); });
     $("#nav-settings").addEventListener("click", function () { go("#/settings"); });

@@ -154,14 +154,15 @@ a { color: var(--primary-text); }
 /* 统计卡片：总数 / 正常 / 警告 / 异常（严重 + 离线），四张一行。 */
 .stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
 .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
-.sc-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.sc-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .sc-ico { font-style: normal; font-weight: 700; }
+.sc-count { font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+.sc-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sc-total { color: var(--primary); }
 .sc-ok { color: var(--ok); }
 .sc-warn { color: var(--warn); }
 .sc-crit { color: var(--crit); }
 .sc-num { display: block; font-size: 28px; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
-.sc-sub { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; }
 .hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
 .hosts-head h2 { margin: 0; }
 /* 服务器卡片网格：手机单列，桌面 ≥900px 两列。 */
@@ -196,8 +197,9 @@ a { color: var(--primary-text); }
 .hm-mount { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hc-metric .bar { height: 6px; margin-top: 6px; }
 .hc-metric .bar > i { border-radius: 6px; }
-/* 底部信息行：可换行，单项不换行。 */
+/* 底部信息行：可换行，单项不换行；手机端运行时间另起一行。 */
 .hc-foot { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 0 12px 12px; font-size: 12px; color: var(--muted); }
+.hf-break { display: none; }
 .hf-item { white-space: nowrap; }
 .hf-item [data-field] { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
 /* 展开层：默认收起，展开后一行或两行轻量信息 + 操作按钮。 */
@@ -296,13 +298,15 @@ table.stat-table tbody tr:last-child td { border-bottom: 0; }
   body { font-size: 13px; }
   .page { padding: 8px; }
   .btn-primary { width: 100%; }
-  .page-head .btn-primary { width: auto; flex: 1; }
   .topbar { padding: 8px 12px; }
   .user-chip { display: none; }
   .auth-wrap { margin-top: 24px; }
-  /* 统计卡片四张一行：收紧内边距与字号，360px 屏也放得下。 */
-  .stat-card { padding: 8px; }
-  .sc-label { font-size: 11px; gap: 4px; }
+  /* 统计卡片四张一行：收紧内边距、间距与字号，360px 屏也放得下
+   * （标签行现在带数量，如“10 台总机器”）。 */
+  .stat-cards { gap: 6px; }
+  .stat-card { padding: 8px 6px; }
+  .sc-label { font-size: 10px; gap: 3px; }
   .sc-num { font-size: 24px; }
-  .sc-sub { font-size: 10px; }
+  /* 卡片底部：运行时间另起一行，Agent 跟在它后面。 */
+  .hf-break { display: block; flex-basis: 100%; height: 0; }
 }
