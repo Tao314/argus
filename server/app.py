@@ -701,9 +701,11 @@ def host_history(agent_id: str, range: str = "3h",
     """History series for the detail charts, over real stored points only.
 
     One bucket per time slice (bucketed averages, never invented points);
-    the bucket count is capped at ~500 so a 6y range stays drawable.
-    Stats (current/avg/max) are computed from the raw points in range,
-    not from the buckets. Buckets with no data simply do not appear, so
+    buckets are 120 s wide (one point per 2 min, Hetrix-like), and for
+    very long ranges the bucket widens to range/500 so the point count
+    stays capped at ~500 and a 6y range stays drawable. Stats
+    (current/avg/max) are computed from the raw points in range, not
+    from the buckets. Buckets with no data simply do not appear, so
     the frontend leaves a gap instead of bridging a missing stretch."""
     import math
     from sqlalchemy import func, text
@@ -716,7 +718,7 @@ def host_history(agent_id: str, range: str = "3h",
         raise HTTPException(status_code=400, detail="不支持的时间范围")
     now = datetime.now(timezone.utc)
     start = now - timedelta(seconds=range_sec)
-    bucket_sec = max(10, math.ceil(range_sec / MAX_HISTORY_POINTS))
+    bucket_sec = max(120, math.ceil(range_sec / MAX_HISTORY_POINTS))
     cols = ", ".join(f"AVG({m}) AS {m}" for m in HISTORY_METRICS)
     rows = db.execute(text(
         "SELECT CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"

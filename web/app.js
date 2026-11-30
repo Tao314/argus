@@ -16,11 +16,13 @@
  *    (Swap, disk I/O, top process, Agent version, specs). The Agent
  *    never reports a total process count or cumulative traffic, so those
  *    are not shown.
- *    Playback is 1 s interpolation: between two adjacent real points the
- *    Playback is 1 s interpolation: between two adjacent real points the
- *    displayed value moves one linear step per second; a real point is
- *    always shown exactly when its time comes, the last real point is
- *    held when the batch runs out, and nothing is ever extrapolated.
+ *    Playback is 1 s Catmull-Rom spline + small Ornstein-Uhlenbeck
+ *    noise: between two adjacent real points the displayed value
+ *    follows a smooth curve (not a straight line) with a slow
+ *    mean-reverting wobble sized by each metric's own recent spread,
+ *    so it moves like a real feed; a real point is always shown
+ *    exactly when its time comes, the last real point is held when
+ *    the batch runs out, and nothing is ever extrapolated.
  *    The 1 s movement is display interpolation only -- the real
  *    measurement is still one sample per sample interval (default 10 s).
  *    Load shows all three values.
@@ -511,24 +513,35 @@
     if (xb) xb.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
-  /* ---------- 1 s interpolated playback (overview + detail) ----------
+  /* ---------- 1 s interpolated playback (overview only) ----------
    * The Agent samples every sample interval (default 10 s) but reports
    * one batch per report interval (default 120 s), so without playback
    * the numbers would only move once per batch. The backend returns the
-   * latest batch's real points; the frontend shows one linear step per
-   * second between two adjacent real points, so the numbers jump every
-   * second like a 1 s live feed.
+   * latest batch's real points; the frontend plays them back at 1 s
+   * steps so the numbers move every second like a live feed.
+   * Playback is Catmull-Rom spline + Ornstein-Uhlenbeck noise, NOT
+   * linear: a straight line between two real points moves at a dead
+   * constant speed and looks fake. The spline (4 points, endpoints
+   * clamped) eases in and out of each real point, and a slow
+   * mean-reverting (OU) wobble is added on top — white noise would
+   * jitter every second and look faker. The wobble's size comes from
+   * each metric's own recent spread (std dev over the batch): CPU /
+   * Load / network get a visible wobble, memory / disk barely move,
+   * because their real values barely move. The wobble is capped at
+   * 20% of the current segment's real-point difference (or 20% of the
+   * local std dev when the segment is flat), so it never fakes a spike.
    * This is DISPLAY interpolation only: the real measurement is still
-   * one sample per sample interval. A real point is always shown exactly
-   * when its time comes (step boundary); when the batch runs out we hold
-   * the last real point -- never extrapolate past the data. A new batch
-   * restarts playback from its first real point, so a late batch snaps
-   * to real values at once: no drift, no accumulated error. Offline
-   * cards/hosts never play: they keep last-known values.
+   * one sample per sample interval. A real point is always shown
+   * exactly when its time comes (step boundary, no noise added); when
+   * the batch runs out we hold the last real point -- never extrapolate
+   * past the data. A new batch restarts playback from its first real
+   * point and resets the wobble, so a late batch snaps to real values
+   * at once: no drift, no accumulated error. Offline cards/hosts never
+   * play: they keep last-known values. Percentages are clamped to
+   * [0, 100], rates and loads to >= 0; uptime is never wobbled.
    * Network is interpolated as the per-sample rate (the backend stores
-   * rates, not cumulative counters); linear on the rate is the honest
-   * choice there. Missing values stay N/A: a null endpoint falls back
-   * to the other endpoint, never to a faked 0.
+   * rates, not cumulative counters). Missing values stay N/A: a null
+   * endpoint falls back to the other endpoint, never to a faked 0.
    * Fetching (every sample interval) only brings new batches; the 1 s
    * display timer does all the moving. Polling keeps running in a
    * background tab; browsers may throttle hidden-tab timers, so we
@@ -538,33 +551,89 @@
     if (b == null) return a;
     return a + (b - a) * frac;
   }
-  function interpPoint(p0, p1, frac) {
-    return {
-      cpu_pct: lerpNum(p0.cpu_pct, p1.cpu_pct, frac),
-      mem_pct: lerpNum(p0.mem_pct, p1.mem_pct, frac),
-      disk_pct: lerpNum(p0.disk_pct, p1.disk_pct, frac),
-      disk_mount: p0.disk_mount,
-      net_rx_mbps: lerpNum(p0.net_rx_mbps, p1.net_rx_mbps, frac),
-      net_tx_mbps: lerpNum(p0.net_tx_mbps, p1.net_tx_mbps, frac),
-      load1: lerpNum(p0.load1, p1.load1, frac),
-      load5: lerpNum(p0.load5, p1.load5, frac),
-      load15: lerpNum(p0.load15, p1.load15, frac),
-      uptime_sec: lerpNum(p0.uptime_sec, p1.uptime_sec, frac),
-      // Second-row rates interpolate like the network rate.
-      swap_pct: lerpNum(p0.swap_pct, p1.swap_pct, frac),
-      disk_read_mbps: lerpNum(p0.disk_read_mbps, p1.disk_read_mbps, frac),
-      disk_write_mbps: lerpNum(p0.disk_write_mbps, p1.disk_write_mbps, frac)
-    };
+  // Standard normal sample (Box-Muller); drives the OU wobble below.
+  function randn() {
+    var u = 0, v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
+  }
+  // Catmull-Rom spline through p1 -> p2, shaped by neighbours p0/p3.
+  // t = 0 gives exactly p1, t = 1 exactly p2; nulls fall back to linear.
+  function catmullRom(p0, p1, p2, p3, t) {
+    if (p1 == null) return p2;
+    if (p2 == null) return p1;
+    if (p0 == null || p3 == null) return lerpNum(p1, p2, t);
+    var t2 = t * t, t3 = t2 * t;
+    return 0.5 * ((2 * p1) + (-p0 + p2) * t +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * t2 +
+      (-p0 + 3 * p1 - 3 * p2 + p3) * t3);
+  }
+  // Metrics the spline plays, with their clamp after the wobble.
+  // uptime_sec is splined but never wobbled (it only ever grows).
+  var PLAY_METRICS = [
+    { k: "cpu_pct", clamp: "pct" }, { k: "mem_pct", clamp: "pct" },
+    { k: "disk_pct", clamp: "pct" }, { k: "net_rx_mbps", clamp: "min0" },
+    { k: "net_tx_mbps", clamp: "min0" }, { k: "load1", clamp: "min0" },
+    { k: "load5", clamp: "min0" }, { k: "load15", clamp: "min0" },
+    { k: "swap_pct", clamp: "pct" }, { k: "disk_read_mbps", clamp: "min0" },
+    { k: "disk_write_mbps", clamp: "min0" }
+  ];
+  // Per-metric std dev over the batch's real points: the wobble's σ.
+  // Nulls skipped; too few points -> 0 (no wobble).
+  function batchSigma(points) {
+    var sig = {};
+    PLAY_METRICS.forEach(function (m) {
+      var vals = [];
+      points.forEach(function (p) { if (p[m.k] != null) vals.push(p[m.k]); });
+      if (vals.length < 2) { sig[m.k] = 0; return; }
+      var mean = vals.reduce(function (a, b) { return a + b; }, 0) / vals.length;
+      var v = vals.reduce(function (a, b) { return a + (b - mean) * (b - mean); }, 0) / vals.length;
+      sig[m.k] = Math.sqrt(v);
+    });
+    return sig;
+  }
+  function interpPoint(pm1, p0, p1, p2, frac) {
+    var pt = { disk_mount: p0.disk_mount };
+    PLAY_METRICS.forEach(function (m) {
+      pt[m.k] = catmullRom(pm1[m.k], p0[m.k], p1[m.k], p2[m.k], frac);
+    });
+    pt.uptime_sec = catmullRom(pm1.uptime_sec, p0.uptime_sec, p1.uptime_sec, p2.uptime_sec, frac);
+    return pt;
+  }
+  // OU wobble, one 1 s step per call. ou[k] mean-reverts to 0 with
+  // rate OU_THETA; diffusion is sized so its stationary std is σ.
+  // Clamped to 20% of max(|segment diff|, σ): never a fake spike.
+  var OU_THETA = 0.3;
+  function applyNoise(st, pt, p0, p1) {
+    PLAY_METRICS.forEach(function (m) {
+      var sig = st.sigma[m.k] || 0;
+      if (!sig) return;
+      var ou = st.ou[m.k] || 0;
+      ou += -OU_THETA * ou + sig * Math.sqrt(2 * OU_THETA) * randn();
+      var diff = (p1[m.k] == null || p0[m.k] == null) ? 0 : Math.abs(p1[m.k] - p0[m.k]);
+      var cap = 0.2 * Math.max(diff, sig);
+      if (ou > cap) ou = cap;
+      if (ou < -cap) ou = -cap;
+      st.ou[m.k] = ou;
+      if (pt[m.k] == null) return;
+      var v = pt[m.k] + ou;
+      pt[m.k] = m.clamp === "pct" ? Math.min(100, Math.max(0, v)) : Math.max(0, v);
+    });
+    return pt;
   }
   // The point to display right now, without stepping: the next real
-  // point exactly at its boundary, an interpolated point in between,
-  // or the last real point once the batch runs out.
+  // point exactly at its boundary, a splined + wobbled point in
+  // between, or the last real point once the batch runs out.
   function currentPoint(st) {
     var n = st.points.length;
     if (st.idx >= n - 1) return st.points[n - 1];
     var frac = st.step / st.sampleSec;
-    return frac === 0 ? st.points[st.idx]
-      : interpPoint(st.points[st.idx], st.points[st.idx + 1], frac);
+    if (frac === 0) return st.points[st.idx];
+    var pm1 = st.points[st.idx - 1] || st.points[st.idx];
+    var p2 = st.points[st.idx + 2] || st.points[st.idx + 1];
+    var pt = interpPoint(pm1, st.points[st.idx], st.points[st.idx + 1], p2, frac);
+    return applyNoise(st, pt, st.points[st.idx], st.points[st.idx + 1]);
   }
   // Advance one 1 s step, then return the point to display.
   function advanceState(st) {
@@ -601,7 +670,7 @@
       var st = playback[h.agent_id];
       if (pts.length) {
         if (!st || st.batchId !== h.batch_id) {
-          st = playback[h.agent_id] = { batchId: h.batch_id, points: pts, idx: 0, step: 0, sampleSec: sampleSec, host: h };
+          st = playback[h.agent_id] = { batchId: h.batch_id, points: pts, idx: 0, step: 0, sampleSec: sampleSec, host: h, sigma: batchSigma(pts), ou: {} };
           paintValues(card, pts[0], h); // snap to the first real point
         } else {
           st.host = h; // keep status/lastseen fresh; idx/step keep running
@@ -689,9 +758,43 @@
   // CPU sample among 0–5% values) is clamped at the top edge instead
   // of squashing the rest flat — the true max stays in the stats table
   // below. A leading stretch with no data at all is shaded and
-  // labelled, never silently empty. viewBox 600x200.
-  function chartSVG(hist, lines, fmtVal, pct) {
-    var pts = (hist && hist.points) || [];
+  // labelled, never silently empty.
+  // Sizing (axis text must never stretch): the SVG is drawn with a
+  // viewBox matching the container's real pixel size (measured after
+  // insertion, see fitCharts) and NO preserveAspectRatio="none" — the
+  // old 600x200 viewBox stretched to full width squashed the axis
+  // labels ~1.8x horizontally on desktop. vw/vh default to the
+  // 600x200 fallback used before insertion.
+  function chartSVG(hist, lines, fmtVal, pct, vw, vh) {
+    vw = vw || CHART_W;
+    vh = vh || CHART_H;
+    var rawPts = (hist && hist.points) || [];
+    // Display thinning (Hetrix-like): the backend buckets history to
+    // 120 s (one point per 2 min), so short ranges already arrive
+    // smooth; for very long ranges the backend widens buckets to keep
+    // <=500 points, and drawing still caps at ~180 points here so the
+    // five lines read as smooth layered bands instead of a comb. Stats
+    // table and tooltip keep the unthinned points and true values —
+    // this is display aggregation, never invented data.
+    var pts = rawPts;
+    if (rawPts.length > 180) {
+      var binSize = Math.ceil(rawPts.length / 180);
+      var thinned = [];
+      for (var b = 0; b < rawPts.length; b += binSize) {
+        var bin = rawPts.slice(b, b + binSize);
+        var avg = { ts: bin[0].ts };
+        Object.keys(bin[0]).forEach(function (k) {
+          if (k === "ts") return;
+          var sum = 0, n = 0;
+          bin.forEach(function (p) {
+            if (typeof p[k] === "number" && p[k] != null) { sum += p[k]; n++; }
+          });
+          avg[k] = n ? sum / n : null;
+        });
+        thinned.push(avg);
+      }
+      pts = thinned;
+    }
     if (!pts.length) return "";
     var from = new Date(hist.from).getTime(), to = new Date(hist.to).getTime();
     if (!(to > from)) return "";
@@ -707,20 +810,20 @@
     var max = vals[vals.length - 1];
     var top = niceCeil(Math.max(p99 * 1.15, max * 0.05));
     if (pct) top = Math.min(100, Math.max(5, top));
-    function X(ts) { return CHART_PL + (new Date(ts).getTime() - from) / (to - from) * (CHART_W - CHART_PL - CHART_PR); }
+    function X(ts) { return CHART_PL + (new Date(ts).getTime() - from) / (to - from) * (vw - CHART_PL - CHART_PR); }
     function Y(v) {
       v = Math.max(0, Math.min(v, top));
-      return CHART_PT + (1 - v / top) * (CHART_H - CHART_PT - CHART_PB);
+      return CHART_PT + (1 - v / top) * (vh - CHART_PT - CHART_PB);
     }
     var ticks = [0, top / 3, 2 * top / 3, top];
-    var out = '<svg class="chart-svg" viewBox="0 0 ' + CHART_W + " " + CHART_H + '" preserveAspectRatio="none">';
+    var out = '<svg class="chart-svg" viewBox="0 0 ' + vw + " " + vh + '">';
     // Leading no-data stretch: shade it and label it, so an empty
     // left side reads as "no data yet", not a broken chart.
     var firstTs = new Date(pts[0].ts).getTime();
     if (firstTs - from > (to - from) * 0.05) {
       var gx1 = X(pts[0].ts);
       if (gx1 - CHART_PL > 8) {
-        out += '<rect x="' + CHART_PL + '" y="' + CHART_PT + '" width="' + (gx1 - CHART_PL).toFixed(1) + '" height="' + (CHART_H - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
+        out += '<rect x="' + CHART_PL + '" y="' + CHART_PT + '" width="' + (gx1 - CHART_PL).toFixed(1) + '" height="' + (vh - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
         if (gx1 - CHART_PL > 70) {
           out += '<text x="' + ((CHART_PL + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(t("no_data")) + '</text>';
         }
@@ -728,13 +831,13 @@
     }
     ticks.forEach(function (tv) {
       var y = Y(tv);
-      out += '<line x1="' + CHART_PL + '" y1="' + y.toFixed(1) + '" x2="' + (CHART_W - CHART_PR) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
+      out += '<line x1="' + CHART_PL + '" y1="' + y.toFixed(1) + '" x2="' + (vw - CHART_PR) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
       out += '<text x="' + (CHART_PL - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#98A2B3">' + esc(fmtVal(tv)) + "</text>";
     });
     [0, 1 / 3, 2 / 3, 1].forEach(function (f) {
       var ts = new Date(from + f * (to - from)).toISOString();
       var anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
-      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (CHART_H - 6) + '" text-anchor="' + anchor + '" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
+      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (vh - 6) + '" text-anchor="' + anchor + '" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
     });
     // Area fills first (all lines), then the lines themselves on top,
     // so overlapping fills never cover a line.
@@ -744,9 +847,9 @@
       var run = [], firstX = 0, lastX = 0;
       function flush() {
         if (run.length > 1) {
-          fills += '<polygon points="' + run.join(" ") + " " + lastX + "," + baseY + " " + firstX + "," + baseY + '" fill="' + ln.color + '" fill-opacity="0.10" stroke="none"/>';
-          strokes += '<polyline points="' + run.join(" ") + '" fill="none" stroke="' + ln.color + '" stroke-width="2"/>';
-        } else if (run.length === 1) strokes += '<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="' + ln.color + '"/>';
+          fills += '<polygon data-key="' + ln.key + '" points="' + run.join(" ") + " " + lastX + "," + baseY + " " + firstX + "," + baseY + '" fill="' + ln.color + '" fill-opacity="0.10" stroke="none"/>';
+          strokes += '<polyline data-key="' + ln.key + '" points="' + run.join(" ") + '" fill="none" stroke="' + ln.color + '" stroke-width="1"/>';
+        } else if (run.length === 1) strokes += '<circle data-key="' + ln.key + '" cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="' + ln.color + '"/>';
         run = [];
       }
       pts.forEach(function (p) {
@@ -760,7 +863,7 @@
       flush();
     });
     out += fills + strokes;
-    out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (CHART_H - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
+    out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (vh - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
     return out;
   }
   // Lines with no data at all in this range are dropped (unsupported
@@ -771,52 +874,84 @@
       return pts.some(function (p) { return p[ln.key] != null; });
     });
   }
+  // Per-chart hidden lines, page session only (reset on every detail
+  // render entry): keyed by the chart's line signature.
+  var chartHidden = {};
+  function chartSig(lines) {
+    return lines.map(function (ln) { return ln.key; }).join("|");
+  }
+  // Legend: color block + name only (no numbers — the stats table
+  // below the chart was removed 2026-11-30). Multi-line legends are
+  // clickable toggles: click hides/shows that line (dimmed +
+  // struck-through when off). Single-line legends are static.
   function legendHTML(hist, lines, fmtVal) {
+    var toggleable = lines.length > 1;
+    var hidden = chartHidden[chartSig(lines)] || {};
     return '<div class="legend">' + lines.map(function (ln) {
-      var st = hist.stats && hist.stats[ln.key];
-      var cur = st ? st.current : null;
-      return '<span class="legend-item"><i style="background:' + ln.color + '"></i>' + esc(ln.label) +
-        " <b>" + esc(cur == null ? "—" : fmtVal(cur)) + "</b></span>";
+      var off = hidden[ln.key] ? ' off' : '';
+      var key = toggleable ? ' data-key="' + ln.key + '"' : '';
+      return '<span class="legend-item' + off + '"' + key + '><i style="background:' + ln.color + '"></i>' +
+        '<span class="legend-label">' + esc(ln.label) + "</span></span>";
     }).join("") + "</div>";
   }
-  // Single-line chart: Current / Average / Max, three columns (§13).
-  function stats3HTML(hist, key, fmtVal) {
-    var st = hist.stats && hist.stats[key];
-    function v(x) { return x == null ? "—" : fmtVal(x); }
-    return '<div class="stat3">' +
-      "<div><div class='k'>" + esc(t("current")) + "</div><div class='v'>" + esc(v(st && st.current)) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("avg")) + "</div><div class='v'>" + esc(v(st && st.avg)) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("max")) + "</div><div class='v'>" + esc(v(st && st.max)) + "</div></div></div>";
+  // Apply the stored hidden state to a rendered card's DOM: dim the
+  // legend item and hide the line + its fill. Runs after every render
+  // (and after fitCharts replaces the <svg> on resize).
+  function applyLegendState(card) {
+    if (!card) return;
+    var svg = card.querySelector("svg");
+    $all(".legend-item[data-key]", card).forEach(function (item) {
+      var key = item.getAttribute("data-key");
+      var sig = $all(".legend-item[data-key]", card).map(function (el) {
+        return el.getAttribute("data-key");
+      }).join("|");
+      var off = !!(chartHidden[sig] && chartHidden[sig][key]);
+      item.classList.toggle("off", off);
+      if (svg) $all('[data-key="' + key + '"]', svg).forEach(function (el) {
+        el.style.display = off ? "none" : "";
+      });
+    });
   }
-  // Multi-line chart: compact table, one row per line (§13).
-  function statsTableHTML(hist, lines, fmtVal) {
-    var rows = lines.map(function (ln) {
-      var st = hist.stats && hist.stats[ln.key];
-      function v(x) { return x == null ? "—" : fmtVal(x); }
-      return "<tr><td style='color:" + ln.color + "'>" + esc(ln.label) + "</td>" +
-        "<td class='num'>" + esc(v(st && st.current)) + "</td>" +
-        "<td class='num'>" + esc(v(st && st.avg)) + "</td>" +
-        "<td class='num'>" + esc(v(st && st.max)) + "</td></tr>";
-    }).join("");
-    return '<div class="table-wrap"><table class="stat-table"><thead><tr><th></th><th class="num">' + esc(t("current")) + '</th><th class="num">' + esc(t("avg")) + '</th><th class="num">' + esc(t("max")) + "</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+  function applyAllLegendStates() {
+    $all("#detail-body section.card").forEach(applyLegendState);
   }
-  // One chart card: title + chart + legend + stats. statKind "single"
-  // (3 columns) or "table" (one row per line). No data at all in this
-  // range -> title + light empty state, never a fake curve.
-  function chartCard(title, hist, lines, fmtVal, statKind, opts) {
+  // Legend click toggles one line (state kept for this page session).
+  function bindLegendToggles() {
+    $all("#detail-body .legend-item[data-key]").forEach(function (item) {
+      if (item._toggleBound) return;
+      item._toggleBound = true;
+      item.addEventListener("click", function () {
+        var card = item.closest("section.card");
+        if (!card) return;
+        var keys = $all(".legend-item[data-key]", card).map(function (el) {
+          return el.getAttribute("data-key");
+        });
+        var sig = keys.join("|");
+        var key = item.getAttribute("data-key");
+        chartHidden[sig] = chartHidden[sig] || {};
+        chartHidden[sig][key] = !chartHidden[sig][key];
+        applyLegendState(card);
+      });
+    });
+    applyAllLegendStates();
+  }
+  // One chart card: title + chart + legend only. The Current/Average/
+  // Max stats table was removed 2026-11-30 (Tristan: keep only the
+  // legend); the backend still computes stats, the frontend just does
+  // not render them. No data at all in this range -> title + light
+  // empty state, never a fake curve.
+  function chartCard(title, hist, lines, fmtVal, opts) {
     opts = opts || {};
     var live = linesWithData(hist, lines);
     var body;
     if (!live.length) {
       body = '<p class="na">' + esc(t("na_chart")) + "</p>";
     } else {
-      CHART_LINES.push({ lines: live, fmt: fmtVal, hist: hist });
+      CHART_LINES.push({ lines: live, fmt: fmtVal, hist: hist, pct: !!opts.pct });
       var svg = chartSVG(hist, live, fmtVal, !!opts.pct);
       body = '<div class="chart-wrap">' + svg +
         '<div class="chart-tip"></div></div>' +
-        legendHTML(hist, live, fmtVal) +
-        (statKind === "table" ? statsTableHTML(hist, live, fmtVal)
-          : stats3HTML(hist, live[0].key, fmtVal));
+        legendHTML(hist, live, fmtVal);
       if (opts.note) body += '<div class="muted" style="margin-top:4px">' + esc(opts.note) + "</div>";
     }
     return '<section class="card"><h2>' + esc(title) + "</h2>" + body + "</section>";
@@ -828,28 +963,20 @@
       { key: "cpu_system_pct", label: t("cpu_system"), color: CHART_COLORS.system },
       { key: "iowait_pct", label: t("iowait"), color: CHART_COLORS.iowait },
       { key: "steal_pct", label: t("steal"), color: CHART_COLORS.steal }
-    ], fmtPct, "table", { pct: true, fmtKey: "pct" });
+    ], fmtPct, { pct: true, fmtKey: "pct" });
   }
-  function memChart(hist, hostInfo) {
-    var st = hist.stats || {};
-    var used = st.mem_used_gb && st.mem_used_gb.current;
-    var total = hostInfo && hostInfo.mem_total_gb;
-    var note = (used != null && total)
-      ? fmtPct(st.mem_pct && st.mem_pct.current) + " · " + fmtNum(used, " GB") + " / " + fmtNum(total, " GB")
-      : null;
+  function memSwapChart(hist, hostInfo) {
+    // Merged 2026-11-30: Memory and Swap were two cards, now one
+    // chart, one line each (same pattern as diskUsageCharts). No
+    // Buffered/Cached: the Agent does not collect them, never
+    // fabricated. linesWithData drops the Swap line when the host
+    // has no Swap configured (or no Swap points in range); the
+    // memory line is always shown when it has data. No note line:
+    // the chart shows the legend only, no current values.
     return chartCard(t("chart_mem"), hist, [
-      { key: "mem_pct", label: t("memory"), color: CHART_COLORS.mem }
-    ], fmtPct, "single", { pct: true, fmtKey: "pct", note: note });
-  }
-  function swapChart(hist, hostInfo) {
-    // No Swap configured and no data: the chart is not shown at all.
-    // Configured but no data in this range: title + empty state.
-    var hasData = linesWithData(hist, [{ key: "swap_pct" }]).length > 0;
-    var configured = hostInfo && hostInfo.swap_total_gb > 0;
-    if (!hasData && !configured) return "";
-    return chartCard(t("chart_swap"), hist, [
+      { key: "mem_pct", label: t("memory"), color: CHART_COLORS.mem },
       { key: "swap_pct", label: t("swap"), color: CHART_COLORS.swap }
-    ], fmtPct, "single", { pct: true, fmtKey: "pct" });
+    ], fmtPct, { pct: true, fmtKey: "pct" });
   }
   function netChart(hist) {
     var max = 0;
@@ -861,30 +988,46 @@
     return chartCard(t("chart_net"), hist, [
       { key: "net_rx_mbps", label: t("net_rx"), color: CHART_COLORS.rx },
       { key: "net_tx_mbps", label: t("net_tx"), color: CHART_COLORS.tx }
-    ], bitsFmt(max), "table", { fmtKey: "bits" });
+    ], bitsFmt(max), { fmtKey: "bits" });
   }
   function diskUsageCharts(hist) {
-    // One chart per mount (§11); falls back to the worst-mount series
-    // when the host has no per-mount history (older Agent).
+    // One chart, one line per mount (merged 2026-11-30: / and
+    // /boot/efi were two cards, now one). Falls back to the worst-mount
+    // series when the host has no per-mount history (older Agent).
     var mounts = (hist && hist.disk_mounts) || [];
     if (mounts.length) {
-      return mounts.map(function (dm) {
-        var sub = { points: dm.points, from: hist.from, to: hist.to,
-                    stats: { pct: dm.stats } };
-        return chartCard(t("chart_disk") + " · " + dm.mount, sub, [
-          { key: "pct", label: t("disk"), color: CHART_COLORS.disk }
-        ], fmtPct, "single", { pct: true, fmtKey: "pct" });
-      }).join("");
+      // Align mounts on the history bucket (bucket_sec, 120 s
+      // normally): per-mount MIN(ts) inside a bucket can differ by
+      // seconds, so merge by bucket key, not by exact timestamp.
+      var bucketMs = (hist.bucket_sec || 120) * 1000;
+      var byBucket = {};
+      var order = [];
+      var palette = ["#B08A4E", "#5879A8", "#4D8C83", "#8A6FA8", "#B66B7B", "#738B58"];
+      mounts.forEach(function (dm, mi) {
+        (dm.points || []).forEach(function (p) {
+          var b = Math.floor(new Date(p.ts).getTime() / bucketMs);
+          if (!byBucket[b]) { byBucket[b] = { ts: p.ts }; order.push(b); }
+          else if (p.ts < byBucket[b].ts) byBucket[b].ts = p.ts;
+          byBucket[b]["disk_" + mi] = p.pct;
+        });
+      });
+      order.sort(function (a, b) { return a - b; });
+      var merged = { points: order.map(function (b) { return byBucket[b]; }),
+                     from: hist.from, to: hist.to };
+      var lines = mounts.map(function (dm, mi) {
+        return { key: "disk_" + mi, label: dm.mount, color: palette[mi % palette.length] };
+      });
+      return chartCard(t("chart_disk"), merged, lines, fmtPct, { pct: true, fmtKey: "pct" });
     }
     return chartCard(t("chart_disk"), hist, [
       { key: "disk_pct", label: t("disk"), color: CHART_COLORS.disk }
-    ], fmtPct, "single", { pct: true, fmtKey: "pct" });
+    ], fmtPct, { pct: true, fmtKey: "pct" });
   }
   function diskIoChart(hist) {
     return chartCard(t("chart_disk_io"), hist, [
       { key: "disk_read_mbps", label: t("disk_read"), color: CHART_COLORS.read },
       { key: "disk_write_mbps", label: t("disk_write"), color: CHART_COLORS.write }
-    ], fmtMBps, "table", { fmtKey: "mbps" });
+    ], fmtMBps, { fmtKey: "mbps" });
   }
   function loadChart(hist, isWin) {
     if (isWin) return "";
@@ -892,7 +1035,7 @@
       { key: "load1", label: t("load1"), color: CHART_COLORS.load1 },
       { key: "load5", label: t("load5"), color: CHART_COLORS.load5 },
       { key: "load15", label: t("load15"), color: CHART_COLORS.load15 }
-    ], function (v) { return fmtNum(v); }, "table", { fmtKey: "num" });
+    ], function (v) { return fmtNum(v); }, { fmtKey: "num" });
   }
   function mountsTable(hist) {
     var mounts = (hist && hist.mounts) || [];
@@ -914,11 +1057,14 @@
       var tip = wrap.querySelector(".chart-tip");
       var cross = wrap.querySelector(".chart-cross");
       if (!svg || !tip || !cross) return;
+      if (svg._tipsBound) return;
+      svg._tipsBound = true;
       var fmtVal = data.fmt || fmtNum;
+      var vw = data.vw || CHART_W;
       function showTip(clientX) {
         var rect = svg.getBoundingClientRect();
         var from = new Date(data.hist.from).getTime(), to = new Date(data.hist.to).getTime();
-        var frac = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width * CHART_W - CHART_PL) / (CHART_W - CHART_PL - CHART_PR)));
+        var frac = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width * vw - CHART_PL) / (vw - CHART_PL - CHART_PR)));
         var target = from + frac * (to - from);
         var best = 0, bestD = Infinity;
         data.hist.points.forEach(function (p, i) {
@@ -926,7 +1072,7 @@
           if (dd < bestD) { bestD = dd; best = i; }
         });
         var p = data.hist.points[best];
-        var x = CHART_PL + (new Date(p.ts).getTime() - from) / (to - from) * (CHART_W - CHART_PL - CHART_PR);
+        var x = CHART_PL + (new Date(p.ts).getTime() - from) / (to - from) * (vw - CHART_PL - CHART_PR);
         cross.setAttribute("x1", x.toFixed(1));
         cross.setAttribute("x2", x.toFixed(1));
         cross.style.display = "";
@@ -949,6 +1095,39 @@
     $all("#detail-body .chart-wrap").forEach(function (wrap, i) {
       var entry = CHART_LINES[i] || { lines: [], fmt: fmtNum, hist: hist };
       wrap._chart = { hist: entry.hist || hist, lines: entry.lines, fmt: entry.fmt };
+    });
+  }
+  // Re-render each chart SVG with a viewBox matching its real pixel
+  // size, so axis text is never stretched (see chartSVG). Runs
+  // synchronously right after innerHTML (before paint, no flash) and
+  // again on window resize (debounced). Replacing the <svg> drops its
+  // tooltip listeners, so bindChartTips must run after this.
+  var chartResizeBound = false;
+  function fitCharts() {
+    $all("#detail-body .chart-wrap").forEach(function (wrap, i) {
+      var entry = CHART_LINES[i];
+      if (!entry || !entry.hist) return;
+      var svg = wrap.querySelector("svg");
+      if (!svg) return;
+      var w = Math.round(wrap.clientWidth);
+      var h = Math.round(svg.getBoundingClientRect().height);
+      if (!(w > 0) || !(h > 0)) return;
+      if (wrap._chart) wrap._chart.vw = w;
+      if (svg.getAttribute("viewBox") === "0 0 " + w + " " + h) return;
+      var html = chartSVG(entry.hist, entry.lines, entry.fmt, !!entry.pct, w, h);
+      if (!html) return;
+      var tmp = document.createElement("div");
+      tmp.innerHTML = html;
+      if (tmp.firstChild) svg.parentNode.replaceChild(tmp.firstChild, svg);
+    });
+  }
+  function bindChartResize() {
+    if (chartResizeBound) return;
+    chartResizeBound = true;
+    var rt = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(rt);
+      rt = setTimeout(function () { fitCharts(); bindChartTips(); applyAllLegendStates(); }, 150);
     });
   }
   var CHART_LINES = []; // lines per rendered chart, in render order
@@ -1143,15 +1322,15 @@
     $("#detail-sub").textContent = sub.join("  ·  ");
     var charts = "";
     if (detailTab === "all") {
-      // §17 fixed order: CPU, Memory, Swap (if any), Network,
+      // §17 fixed order: CPU, Memory+Swap (one chart), Network,
       // Disk Usage, Disk I/O (if any), Load (Misc).
-      charts = cpuChart(hist) + memChart(hist, hi) + swapChart(hist, hi) +
+      charts = cpuChart(hist) + memSwapChart(hist, hi) +
         netChart(hist) + diskUsageCharts(hist) + diskIoChart(hist) +
         loadChart(hist, isWin);
     } else if (detailTab === "cpu") {
       charts = cpuChart(hist);
     } else if (detailTab === "ram") {
-      charts = memChart(hist, hi) + swapChart(hist, hi);
+      charts = memSwapChart(hist, hi);
     } else if (detailTab === "net") {
       charts = netChart(hist);
     } else if (detailTab === "disk") {
@@ -1181,7 +1360,10 @@
     bindDetailActions(d);
     bindDetailTabs();
     wireChartTips(hist);
+    fitCharts();
+    bindChartResize();
     bindChartTips();
+    bindLegendToggles();
   }
   function bindDetailActions(d) {
     $("#btn-restart").addEventListener("click", function () { openConfirm(d); });

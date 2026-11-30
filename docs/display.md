@@ -32,9 +32,9 @@ H. Uptime / Agent / Events：Host Uptime、Agent Connectivity、External Check �
 HTTP/HTTPS、Ping、TCP、DNS 各给状态、响应时间、曲线、Down/Recovery 时间线；另有 24h 状态时间条；v1.0 只有 1 个 Probe，不做多节点地图。
 
 ## 动静结合（核心）
-- 动：总览卡片的当前数字、进度条、状态灯、Last Report、Top N、检查状态、Agent 状态（总览 1 秒插值显示）；只让这些动，别满屏闪
+- 动：总览卡片的当前数字、进度条、状态灯、Last Report、Top N、检查状态、Agent 状态（总览 1 秒插值显示）；只让这些动，别满屏闪。总览每秒跳动用 Catmull-Rom 样条 + Ornstein-Uhlenbeck 小幅抖动（抖动强度按各指标近期真实波动来，内存/磁盘几乎不动），不是直线插值；真实点时刻贴合真实值，新一批到达立刻贴合，详情页不动、只画真实历史曲线
 - 静：详情页历史曲线、Avg/Max、阈值线、告警/重启/Agent 时间线、Check 历史——详情页不跳动，曲线只画真实历史点
-- 详情页结构（ChatGPT 方案 ~/workspace/argus-detail-design.md，2026-11-30）：Server Info 单卡四组（运行状态/系统信息/CPU 信息/资源配置，默认收起、点开才看）→ All/CPU/RAM/Net/Disk/Misc 标签 → 时间范围 3h/6h/12h/24h/72h/7d/15d/30d/3m/6m/1y/3y/6y（默认 24h，各标签记住各自范围）→ 历史曲线（多曲线用紧凑统计表，单曲线用 Current/Average/Max 三列；缺失断线不补零；离线保留历史、不灰化整页）；Y 轴按数据自动缩放（取 99 百分位加余量后取整到好看刻度，百分比图上限 100% 下限 5%，单个尖峰贴顶显示不压扁其余数据、真实最大值仍在统计表里；每条线下有浅色面积填充；窗口开头一段无数据时底纹 +“无数据”标注）；All 标签顺序：CPU、Memory、Swap、Network、Disk Usage、Disk I/O、Load
+- 详情页结构（ChatGPT 方案 ~/workspace/argus-detail-design.md，2026-11-30）：Server Info 单卡四组（运行状态/系统信息/CPU 信息/资源配置，默认收起、点开才看）→ All/CPU/RAM/Net/Disk/Misc 标签 → 时间范围 3h/6h/12h/24h/72h/7d/15d/30d/3m/6m/1y/3y/6y（默认 24h，各标签记住各自范围）→ 历史曲线（只留图例：色块 + 名称，多线图例可点开关，单线图例静态；统计表已去掉，后端 Current/Average/Max 仍算、前端不显示；缺失断线不补零；离线保留历史、不灰化整页）；Y 轴按数据自动缩放（取 99 百分位加余量后取整到好看刻度，百分比图上限 100% 下限 5%，单个尖峰贴顶显示不压扁其余数据）；历史接口 120 秒一个桶（2 分钟一个点，超长范围桶加宽、点数不超过 500，统计值仍按原始点算）；曲线 1px 细线、每条线下有浅色面积填充、多线默认全显示；SVG 视图按容器实测像素尺寸渲染（窗口变化时重算），坐标轴文字不拉伸；窗口开头一段无数据时底纹 +“无数据”标注；以上六项（2 分钟点/1px 线/面积填充/Y 轴自缩放/坐标轴不拉伸/只留图例）覆盖全部历史图表（CPU、内存、Swap、网络、磁盘、磁盘 I/O、Load，共用 chartSVG，无别的渲染路径）；磁盘使用率多挂载点合一张图（每挂载点一条线，按历史桶对齐时间戳，图例可开关）；内存 + Swap 合一张图（内存一条线、Swap 一条线，图例可开关；无 Swap 的机子只画内存线；Buffered/Cached Agent 没采，不造假、不画）；All 标签顺序：CPU、Memory+Swap、Network、Disk Usage、Disk I/O、Load
 - 每个指标区都是“上面当前值、下面历史图”；总览是动为主、历史为辅
 - 每指标最多 Current / Avg / Max，且必须跟当前范围一致；p95 只放历史统计区，不跟回放跳，v1.0 不必全指标都给，P1 再扩
 - 阈值线只画当前生效的告警阈值（Warning 黄虚线、Critical 红虚线），没规则的不画假线；曲线上标事件：红 Critical、黄 Warning、灰运维、绿 Recovery，点标记能看事件名/时间/持续/触发值/阈值/恢复值，点时间线能定位到当时曲线

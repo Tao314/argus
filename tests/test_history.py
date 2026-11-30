@@ -1,4 +1,4 @@
-"""History endpoint: range filtering, bucket downsampling (<=500),
+"""History endpoint: range filtering, 120 s buckets (<=500 points),
 stats from raw points, Server Info fields from host_info."""
 import os
 import tempfile
@@ -72,7 +72,7 @@ def test_history_range_filter_and_stats():
     assert len(d3["mounts"]) == 1
 
 
-def test_history_downsamples_to_500():
+def test_history_two_minute_buckets():
     reg = _register("vps-hist-2")
     token = reg["bootstrap_token"]
     # 1200 points over 3h (10 batches x 120), 9 s apart.
@@ -87,11 +87,23 @@ def test_history_downsamples_to_500():
         if r.json().get("agent_token"):
             token = r.json()["agent_token"]
     d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
-    assert len(d["points"]) <= 500
-    assert d["bucket_sec"] >= 10
+    # 120 s buckets: 3h / 120s = 90 points (89-91, epoch alignment).
+    assert d["bucket_sec"] == 120
+    assert 89 <= len(d["points"]) <= 91
+    # Adjacent bucket timestamps are one 120 s bucket apart (the first
+    # 9 s-spaced point in each bucket lands 0-9 s after its boundary).
+    # The first diff is skipped: the range start cuts the first bucket
+    # short, so it can be under 120 s.
+    ts = [datetime.fromisoformat(p["ts"].replace("Z", "+00:00")) for p in d["points"]]
+    diffs = [(ts[i + 1] - ts[i]).total_seconds() for i in range(len(ts) - 1)]
+    assert diffs[1:] and all(111 <= x <= 129 for x in diffs[1:])
     # Stats still come from the raw points, not the buckets.
     assert d["stats"]["cpu_pct"]["max"] == 139.0  # 20 + 119
     assert d["stats"]["cpu_pct"]["current"] == 139.0
+    # Long range: bucket widens past 120 s so points stay <= 500.
+    d24 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=24h").json()
+    assert d24["bucket_sec"] == 173  # ceil(86400 / 500)
+    assert len(d24["points"]) <= 500
 
 
 def test_history_errors_and_empty():

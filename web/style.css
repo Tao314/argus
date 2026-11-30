@@ -258,13 +258,9 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .legend-item i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
-.legend-item b { color: var(--text); font-variant-numeric: tabular-nums; }
-.stat3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
-.stat3 .k { font-size: 12px; color: var(--muted); }
-.stat3 .v { font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
-table.stat-table td, table.stat-table th { padding: 4px 8px; }
-table.stat-table td:first-child { font-weight: 600; }
-table.stat-table tbody tr:last-child td { border-bottom: 0; }
+.legend-item[data-key] { cursor: pointer; }
+.legend-item.off { opacity: .45; }
+.legend-item.off .legend-label { text-decoration: line-through; }
 
 /* ---------- 登录 ---------- */
 .auth-wrap { max-width: 420px; margin: 48px auto 0; }
