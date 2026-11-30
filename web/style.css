@@ -213,7 +213,7 @@ a { color: var(--primary-text); }
 .host-card.offline { background: var(--sub-bg); }
 .host-card.offline .hc-name, .host-card.offline .hm-value { color: var(--muted); }
 .bar { height: 8px; background: var(--border); border-radius: 8px; overflow: hidden; margin-top: 4px; }
-.bar > i { display: block; height: 100%; border-radius: 8px; background: var(--ok-bar); transition: width 1s linear; }
+.bar > i { display: block; height: 100%; border-radius: 8px; background: var(--ok-bar); transition: none; }
 .bar.warn > i { background: var(--warn-bar); }
 .bar.crit > i { background: var(--crit-bar); }
 .bar.off > i { background: var(--off-bar); transition: none; }

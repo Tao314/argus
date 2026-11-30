@@ -22,8 +22,26 @@ def test_never_reported_is_offline():
 
 def test_critical_beats_warning():
     assert compute_status(NOW, 60, 96, 50, 50, now=NOW) == "Critical"
-    assert compute_status(NOW, 60, 85, 50, 50, now=NOW) == "Warning"
+    assert compute_status(NOW, 60, 60, 50, 50, now=NOW) == "Warning"
     assert compute_status(NOW, 60, 10, 10, 10, now=NOW) == "Normal"
+
+
+def test_threshold_boundaries_50_80():
+    # Boundaries are inclusive: 50 warns, 80 is critical; the same
+    # unified thresholds apply to all three metrics (2026-11-30).
+    for idx in range(3):
+        vals = [10, 10, 10]
+        vals[idx] = 49.9
+        assert compute_status(NOW, 60, *vals, now=NOW) == "Normal"
+        vals[idx] = 50
+        assert compute_status(NOW, 60, *vals, now=NOW) == "Warning"
+        vals[idx] = 79.9
+        assert compute_status(NOW, 60, *vals, now=NOW) == "Warning"
+        vals[idx] = 80
+        assert compute_status(NOW, 60, *vals, now=NOW) == "Critical"
+    # Critical outranks Warning across metrics.
+    assert compute_status(NOW, 60, 80, 60, 10, now=NOW) == "Critical"
+    assert compute_status(NOW, 60, 60, 10, 80, now=NOW) == "Critical"
 
 
 def test_worst_disk_never_average():

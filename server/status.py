@@ -9,9 +9,12 @@ import math
 from datetime import datetime, timezone
 
 OFFLINE_AFTER_SEC = 180
-WARN_CPU, CRIT_CPU = 80.0, 95.0
-WARN_MEM, CRIT_MEM = 85.0, 95.0
-WARN_DISK, CRIT_DISK = 85.0, 95.0
+# Display thresholds, unified across CPU / memory / disk (Tristan
+# 2026-11-30): <50% Normal, 50-80% Warning, >=80% Critical (50 and
+# 80 inclusive). These are display colors, NOT alert rules.
+WARN_CPU, CRIT_CPU = 50.0, 80.0
+WARN_MEM, CRIT_MEM = 50.0, 80.0
+WARN_DISK, CRIT_DISK = 50.0, 80.0
 STATUS_ORDER = {"Offline": 0, "Critical": 1, "Warning": 2, "Normal": 3}
 
 

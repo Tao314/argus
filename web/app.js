@@ -80,7 +80,7 @@
   var currentDetailId = null;
   var showDeleted = false;
   var expandedHosts = {}; // agent_id -> true while its extra layer is open
-  var detailTab = "all"; // all/cpu/ram/net/disk/misc; each tab remembers its own range (see detailRanges)
+  var detailTab = "all"; // all/cpu/ram/net/disk/misc; one shared range for all tabs (see detailRangeValue)
 
   function $(s, r) { return (r || document).querySelector(s); }
   function $all(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -227,12 +227,28 @@
     return '<span class="badge badge-' + cls + '"><i class="bi">' +
       (STATUS_ICON[status] || "⊘") + "</i>" + esc(label) + "</span>";
   }
+  // Per-bar color follows its own value against the unified display
+  // thresholds (Tristan 2026-11-30): <50% green, 50-80% yellow,
+  // >=80% red. These are display colors, NOT alert rules.
   function barClass(v, status) {
     if (status === "Offline") return "off";
     if (v == null) return "";
-    if (v >= 95) return "crit";
-    if (v >= 80) return "warn";
+    if (v >= 80) return "crit";
+    if (v >= 50) return "warn";
     return "";
+  }
+  // Card color is the worst of its three metrics (red outranks
+  // yellow outranks green); Offline stays grey whatever the values.
+  function metricLevel(v) {
+    if (v == null) return 0;
+    if (v >= 80) return 2;
+    if (v >= 50) return 1;
+    return 0;
+  }
+  function liveStatus(vals, hostStatus) {
+    if (hostStatus === "Offline") return "Offline";
+    var worst = Math.max(metricLevel(vals.cpu_pct), metricLevel(vals.mem_pct), metricLevel(vals.disk_pct));
+    return worst === 2 ? "Critical" : worst === 1 ? "Warning" : "Normal";
   }
 
   /* ---------- auth ---------- */
@@ -692,12 +708,13 @@
    * place that moves every second. Missing stretches break the line
    * (never bridged, never zero-filled); unsupported metrics are not
    * shown at all. Offline keeps its history; the page is not greyed.
-   * Default range 24h; each tab remembers its own last range. */
+   * One shared range for all tabs/charts (Tristan 2026-11-30: the
+   * time setting applies to every chart, axes stay in sync). */
   var DETAIL_TABS = ["all", "cpu", "ram", "net", "disk", "misc"];
   var RANGES = ["3h", "6h", "12h", "24h", "72h", "7d", "15d", "30d", "3m", "6m", "1y", "3y", "6y"];
-  var detailRanges = { all: "24h", cpu: "24h", ram: "24h", net: "24h", disk: "24h", misc: "24h" };
+  var detailRangeValue = "24h"; // single shared range, not per-tab
   var serverInfoCollapsed = true;
-  function detailRange() { return detailRanges[detailTab] || "24h"; }
+  function detailRange() { return detailRangeValue; }
   // §18 unified chart palette (muted, Argus palette A family).
   var CHART_COLORS = {
     cpu: "#5879A8", user: "#8A6FA8", system: "#4D8C83",
@@ -764,10 +781,19 @@
   // insertion, see fitCharts) and NO preserveAspectRatio="none" — the
   // old 600x200 viewBox stretched to full width squashed the axis
   // labels ~1.8x horizontally on desktop. vw/vh default to the
-  // 600x200 fallback used before insertion.
-  function chartSVG(hist, lines, fmtVal, pct, vw, vh) {
+  // 600x200 fallback used before insertion. Lines may carry
+  // axis: "right" for a second (right) Y axis — left and right tops
+  // are scaled independently from each line group's own p99, and
+  // extra.rightFmt formats the right ticks. Axis paddings are sized
+  // from the longest tick label (~6.6px/char at 11px font + gap):
+  // the old fixed 46px left padding clipped wide labels ("38 MB/s"
+  // lost its left half). Geometry is exposed on chartSVG._geom so
+  // chartCard/fitCharts/tooltip use the same pl/pr.
+  function chartSVG(hist, lines, fmtVal, pct, vw, vh, extra) {
     vw = vw || CHART_W;
     vh = vh || CHART_H;
+    extra = extra || {};
+    var rightFmt = extra.rightFmt || null;
     var rawPts = (hist && hist.points) || [];
     // Display thinning (Hetrix-like): the backend buckets history to
     // 120 s (one point per 2 min), so short ranges already arrive
@@ -798,42 +824,84 @@
     if (!pts.length) return "";
     var from = new Date(hist.from).getTime(), to = new Date(hist.to).getTime();
     if (!(to > from)) return "";
-    var vals = [];
-    lines.forEach(function (ln) {
-      pts.forEach(function (p) {
-        if (p[ln.key] != null) vals.push(p[ln.key]);
+    // Split lines by axis; each axis scales from its own data.
+    var leftLines = [], rightLines = [];
+    lines.forEach(function (ln) { (ln.axis === "right" ? rightLines : leftLines).push(ln); });
+    function collect(ls) {
+      var v = [];
+      ls.forEach(function (ln) {
+        pts.forEach(function (p) { if (p[ln.key] != null) v.push(p[ln.key]); });
       });
-    });
-    if (!vals.length) return "";
-    vals.sort(function (a, b) { return a - b; });
-    var p99 = vals[Math.min(vals.length - 1, Math.floor(0.99 * (vals.length - 1)))];
-    var max = vals[vals.length - 1];
-    var top = niceCeil(Math.max(p99 * 1.15, max * 0.05));
-    if (pct) top = Math.min(100, Math.max(5, top));
-    function X(ts) { return CHART_PL + (new Date(ts).getTime() - from) / (to - from) * (vw - CHART_PL - CHART_PR); }
-    function Y(v) {
+      return v;
+    }
+    var leftVals = collect(leftLines), rightVals = collect(rightLines);
+    // No left data but right data: draw the right series on the
+    // single (left) axis instead of an empty chart.
+    var rightOnly = !leftVals.length && rightVals.length > 0;
+    if (rightOnly) { leftLines = rightLines; leftVals = rightVals; rightLines = []; rightVals = []; }
+    if (!leftVals.length) return "";
+    function axisTop(vals, isPct) {
+      var s = vals.slice().sort(function (a, b) { return a - b; });
+      var p99 = s[Math.min(s.length - 1, Math.floor(0.99 * (s.length - 1)))];
+      var mx = s[s.length - 1];
+      var top = niceCeil(Math.max(p99 * 1.15, mx * 0.05));
+      if (isPct) top = Math.min(100, Math.max(5, top));
+      return top;
+    }
+    var topL = axisTop(leftVals, pct);
+    var topR = rightVals.length ? axisTop(rightVals, false) : 0;
+    var hasRight = rightVals.length > 0;
+    var leftFmt = rightOnly ? (rightFmt || fmtVal) : fmtVal;
+    function tickLabels(top, fmt) {
+      return [0, top / 3, 2 * top / 3, top].map(function (v) { return fmt(v); });
+    }
+    var leftLabels = tickLabels(topL, leftFmt);
+    var maxL = 0;
+    leftLabels.forEach(function (s) { maxL = Math.max(maxL, String(s).length); });
+    var pl = Math.max(CHART_PL, Math.ceil(maxL * 6.6) + 10);
+    var pr = CHART_PR;
+    var rightLabels = [];
+    if (hasRight) {
+      rightLabels = tickLabels(topR, rightFmt || fmtVal);
+      var maxR = 0;
+      rightLabels.forEach(function (s) { maxR = Math.max(maxR, String(s).length); });
+      pr = Math.max(52, Math.ceil(maxR * 6.6) + 10);
+    }
+    chartSVG._geom = { pl: pl, pr: pr };
+    function X(ts) { return pl + (new Date(ts).getTime() - from) / (to - from) * (vw - pl - pr); }
+    function Y(v, axis) {
+      var top = axis === "right" ? topR : topL;
       v = Math.max(0, Math.min(v, top));
       return CHART_PT + (1 - v / top) * (vh - CHART_PT - CHART_PB);
     }
-    var ticks = [0, top / 3, 2 * top / 3, top];
+    var ticks = [0, topL / 3, 2 * topL / 3, topL];
     var out = '<svg class="chart-svg" viewBox="0 0 ' + vw + " " + vh + '">';
     // Leading no-data stretch: shade it and label it, so an empty
     // left side reads as "no data yet", not a broken chart.
     var firstTs = new Date(pts[0].ts).getTime();
     if (firstTs - from > (to - from) * 0.05) {
       var gx1 = X(pts[0].ts);
-      if (gx1 - CHART_PL > 8) {
-        out += '<rect x="' + CHART_PL + '" y="' + CHART_PT + '" width="' + (gx1 - CHART_PL).toFixed(1) + '" height="' + (vh - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
-        if (gx1 - CHART_PL > 70) {
-          out += '<text x="' + ((CHART_PL + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(t("no_data")) + '</text>';
+      if (gx1 - pl > 8) {
+        out += '<rect x="' + pl + '" y="' + CHART_PT + '" width="' + (gx1 - pl).toFixed(1) + '" height="' + (vh - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
+        if (gx1 - pl > 70) {
+          out += '<text x="' + ((pl + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(t("no_data")) + '</text>';
         }
       }
     }
     ticks.forEach(function (tv) {
-      var y = Y(tv);
-      out += '<line x1="' + CHART_PL + '" y1="' + y.toFixed(1) + '" x2="' + (vw - CHART_PR) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
-      out += '<text x="' + (CHART_PL - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#98A2B3">' + esc(fmtVal(tv)) + "</text>";
+      var y = Y(tv, "left");
+      out += '<line x1="' + pl + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
+      out += '<text x="' + (pl - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#98A2B3">' + esc(leftFmt(tv)) + "</text>";
     });
+    // Right-axis ticks: short tick marks + labels at the right edge,
+    // no second set of gridlines (they would cross the left grid).
+    if (hasRight) {
+      [0, topR / 3, 2 * topR / 3, topR].forEach(function (tv, i) {
+        var y = Y(tv, "right");
+        out += '<line x1="' + (vw - pr) + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr + 4) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
+        out += '<text x="' + (vw - pr + 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="start" font-size="11" fill="#98A2B3">' + esc(rightLabels[i]) + "</text>";
+      });
+    }
     [0, 1 / 3, 2 / 3, 1].forEach(function (f) {
       var ts = new Date(from + f * (to - from)).toISOString();
       var anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
@@ -842,7 +910,7 @@
     // Area fills first (all lines), then the lines themselves on top,
     // so overlapping fills never cover a line.
     var fills = "", strokes = "";
-    var baseY = Y(0).toFixed(1);
+    var baseY = Y(0, "left").toFixed(1);
     lines.forEach(function (ln) {
       var run = [], firstX = 0, lastX = 0;
       function flush() {
@@ -858,7 +926,7 @@
         var x = X(p.ts).toFixed(1);
         if (!run.length) firstX = x;
         lastX = x;
-        run.push(x + "," + Y(v).toFixed(1));
+        run.push(x + "," + Y(v, ln.axis).toFixed(1));
       });
       flush();
     });
@@ -947,8 +1015,15 @@
     if (!live.length) {
       body = '<p class="na">' + esc(t("na_chart")) + "</p>";
     } else {
-      CHART_LINES.push({ lines: live, fmt: fmtVal, hist: hist, pct: !!opts.pct });
-      var svg = chartSVG(hist, live, fmtVal, !!opts.pct);
+      // Per-line formatter (tooltip uses ln.fmt so right-axis lines
+      // show MB/s, not %); geometry from chartSVG._geom so the
+      // tooltip and resize re-render use the same paddings.
+      live.forEach(function (ln) {
+        ln.fmt = ln.axis === "right" ? (opts.rightFmt || fmtVal) : fmtVal;
+      });
+      var svg = chartSVG(hist, live, fmtVal, !!opts.pct, undefined, undefined, { rightFmt: opts.rightFmt || null });
+      var g = chartSVG._geom || { pl: CHART_PL, pr: CHART_PR };
+      CHART_LINES.push({ lines: live, fmt: fmtVal, hist: hist, pct: !!opts.pct, rightFmt: opts.rightFmt || null, pl: g.pl, pr: g.pr });
       body = '<div class="chart-wrap">' + svg +
         '<div class="chart-tip"></div></div>' +
         legendHTML(hist, live, fmtVal);
@@ -967,7 +1042,7 @@
   }
   function memSwapChart(hist, hostInfo) {
     // Merged 2026-11-30: Memory and Swap were two cards, now one
-    // chart, one line each (same pattern as diskUsageCharts). No
+    // chart, one line each (same pattern as diskChart). No
     // Buffered/Cached: the Agent does not collect them, never
     // fabricated. linesWithData drops the Swap line when the host
     // has no Swap configured (or no Swap points in range); the
@@ -990,44 +1065,50 @@
       { key: "net_tx_mbps", label: t("net_tx"), color: CHART_COLORS.tx }
     ], bitsFmt(max), { fmtKey: "bits" });
   }
-  function diskUsageCharts(hist) {
-    // One chart, one line per mount (merged 2026-11-30: / and
-    // /boot/efi were two cards, now one). Falls back to the worst-mount
-    // series when the host has no per-mount history (older Agent).
+  function diskChart(hist) {
+    // Merged 2026-11-30: Disk Usage and Disk I/O were two cards, now
+    // one dual-axis chart — usage % (left axis, one line per mount)
+    // and I/O read/write rates (right axis). Same bucket alignment
+    // as the old per-mount merge: per-mount MIN(ts) inside a bucket
+    // can differ by seconds, so merge by bucket key, not by exact
+    // timestamp. Falls back to the worst-mount series when the host
+    // has no per-mount history (older Agent); linesWithData drops
+    // the I/O lines when the host reports no I/O, leaving a plain
+    // single-axis usage chart (and vice versa).
     var mounts = (hist && hist.disk_mounts) || [];
-    if (mounts.length) {
-      // Align mounts on the history bucket (bucket_sec, 120 s
-      // normally): per-mount MIN(ts) inside a bucket can differ by
-      // seconds, so merge by bucket key, not by exact timestamp.
-      var bucketMs = (hist.bucket_sec || 120) * 1000;
-      var byBucket = {};
-      var order = [];
-      var palette = ["#B08A4E", "#5879A8", "#4D8C83", "#8A6FA8", "#B66B7B", "#738B58"];
-      mounts.forEach(function (dm, mi) {
-        (dm.points || []).forEach(function (p) {
-          var b = Math.floor(new Date(p.ts).getTime() / bucketMs);
-          if (!byBucket[b]) { byBucket[b] = { ts: p.ts }; order.push(b); }
-          else if (p.ts < byBucket[b].ts) byBucket[b].ts = p.ts;
-          byBucket[b]["disk_" + mi] = p.pct;
-        });
-      });
-      order.sort(function (a, b) { return a - b; });
-      var merged = { points: order.map(function (b) { return byBucket[b]; }),
-                     from: hist.from, to: hist.to };
-      var lines = mounts.map(function (dm, mi) {
-        return { key: "disk_" + mi, label: dm.mount, color: palette[mi % palette.length] };
-      });
-      return chartCard(t("chart_disk"), merged, lines, fmtPct, { pct: true, fmtKey: "pct" });
+    var bucketMs = (hist.bucket_sec || 120) * 1000;
+    var byBucket = {};
+    var order = [];
+    var palette = ["#B08A4E", "#5879A8", "#4D8C83", "#8A6FA8", "#B66B7B", "#738B58"];
+    function put(ts, key, val) {
+      if (val == null) return;
+      var b = Math.floor(new Date(ts).getTime() / bucketMs);
+      if (!byBucket[b]) { byBucket[b] = { ts: ts }; order.push(b); }
+      else if (ts < byBucket[b].ts) byBucket[b].ts = ts;
+      byBucket[b][key] = val;
     }
-    return chartCard(t("chart_disk"), hist, [
-      { key: "disk_pct", label: t("disk"), color: CHART_COLORS.disk }
-    ], fmtPct, { pct: true, fmtKey: "pct" });
-  }
-  function diskIoChart(hist) {
-    return chartCard(t("chart_disk_io"), hist, [
-      { key: "disk_read_mbps", label: t("disk_read"), color: CHART_COLORS.read },
-      { key: "disk_write_mbps", label: t("disk_write"), color: CHART_COLORS.write }
-    ], fmtMBps, { fmtKey: "mbps" });
+    var lines = [];
+    if (mounts.length) {
+      mounts.forEach(function (dm, mi) {
+        (dm.points || []).forEach(function (p) { put(p.ts, "disk_" + mi, p.pct); });
+        lines.push({ key: "disk_" + mi, label: dm.mount, color: palette[mi % palette.length] });
+      });
+    } else {
+      (hist.points || []).forEach(function (p) { put(p.ts, "disk_pct", p.disk_pct); });
+      lines.push({ key: "disk_pct", label: t("disk"), color: CHART_COLORS.disk });
+    }
+    (hist.points || []).forEach(function (p) {
+      put(p.ts, "disk_read_mbps", p.disk_read_mbps);
+      put(p.ts, "disk_write_mbps", p.disk_write_mbps);
+    });
+    lines.push(
+      { key: "disk_read_mbps", label: t("disk_read"), color: CHART_COLORS.read, axis: "right" },
+      { key: "disk_write_mbps", label: t("disk_write"), color: CHART_COLORS.write, axis: "right" }
+    );
+    order.sort(function (a, b) { return a - b; });
+    var merged = { points: order.map(function (b) { return byBucket[b]; }),
+                   from: hist.from, to: hist.to };
+    return chartCard(t("disk"), merged, lines, fmtPct, { pct: true, fmtKey: "pct", rightFmt: fmtMBps });
   }
   function loadChart(hist, isWin) {
     if (isWin) return "";
@@ -1061,10 +1142,11 @@
       svg._tipsBound = true;
       var fmtVal = data.fmt || fmtNum;
       var vw = data.vw || CHART_W;
+      var pl = data.pl || CHART_PL, pr = data.pr || CHART_PR;
       function showTip(clientX) {
         var rect = svg.getBoundingClientRect();
         var from = new Date(data.hist.from).getTime(), to = new Date(data.hist.to).getTime();
-        var frac = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width * vw - CHART_PL) / (vw - CHART_PL - CHART_PR)));
+        var frac = Math.max(0, Math.min(1, ((clientX - rect.left) / rect.width * vw - pl) / (vw - pl - pr)));
         var target = from + frac * (to - from);
         var best = 0, bestD = Infinity;
         data.hist.points.forEach(function (p, i) {
@@ -1072,13 +1154,14 @@
           if (dd < bestD) { bestD = dd; best = i; }
         });
         var p = data.hist.points[best];
-        var x = CHART_PL + (new Date(p.ts).getTime() - from) / (to - from) * (vw - CHART_PL - CHART_PR);
+        var x = pl + (new Date(p.ts).getTime() - from) / (to - from) * (vw - pl - pr);
         cross.setAttribute("x1", x.toFixed(1));
         cross.setAttribute("x2", x.toFixed(1));
         cross.style.display = "";
         tip.innerHTML = "<b>" + esc(fmtTime(p.ts)) + "</b><br>" + data.lines.map(function (ln) {
           var v = p[ln.key];
-          return esc(ln.label) + ": " + esc(v == null ? "—" : fmtVal(v));
+          var f = ln.fmt || fmtVal;
+          return esc(ln.label) + ": " + esc(v == null ? "—" : f(v));
         }).join("<br>");
         tip.style.display = "block";
         tip.style.left = Math.max(0, Math.min(rect.width - tip.offsetWidth, (clientX - rect.left) + 12)) + "px";
@@ -1094,7 +1177,7 @@
   function wireChartTips(hist) {
     $all("#detail-body .chart-wrap").forEach(function (wrap, i) {
       var entry = CHART_LINES[i] || { lines: [], fmt: fmtNum, hist: hist };
-      wrap._chart = { hist: entry.hist || hist, lines: entry.lines, fmt: entry.fmt };
+      wrap._chart = { hist: entry.hist || hist, lines: entry.lines, fmt: entry.fmt, pl: entry.pl, pr: entry.pr };
     });
   }
   // Re-render each chart SVG with a viewBox matching its real pixel
@@ -1114,11 +1197,12 @@
       if (!(w > 0) || !(h > 0)) return;
       if (wrap._chart) wrap._chart.vw = w;
       if (svg.getAttribute("viewBox") === "0 0 " + w + " " + h) return;
-      var html = chartSVG(entry.hist, entry.lines, entry.fmt, !!entry.pct, w, h);
+      var html = chartSVG(entry.hist, entry.lines, entry.fmt, !!entry.pct, w, h, { rightFmt: entry.rightFmt });
       if (!html) return;
       var tmp = document.createElement("div");
       tmp.innerHTML = html;
       if (tmp.firstChild) svg.parentNode.replaceChild(tmp.firstChild, svg);
+      if (wrap._chart && chartSVG._geom) { wrap._chart.pl = chartSVG._geom.pl; wrap._chart.pr = chartSVG._geom.pr; }
     });
   }
   function bindChartResize() {
@@ -1165,6 +1249,17 @@
     setMetric(card, "cpu", vals.cpu_pct, h.status);
     setMetric(card, "mem", vals.mem_pct, h.status);
     setMetric(card, "disk", vals.disk_pct, h.status);
+    // Card color follows the worst of the three live values on every
+    // 1 s tick (not just on the next batch): crossing 50% / 80%
+    // recolors the top strip, header tint and badge at once.
+    var ls = liveStatus(vals, h.status);
+    if (card._liveStatus !== ls) {
+      card._liveStatus = ls;
+      var lcls = STATUS_CLASS[ls] || "offline";
+      card.className = card.className.replace(/st-(normal|warning|critical|offline)/, "st-" + lcls);
+      var b = card.querySelector(".hc-head .badge");
+      if (b) b.outerHTML = statusBadge(ls);
+    }
     setFieldAll(rows, "disk-mount", vals.disk_mount || "");
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
@@ -1291,13 +1386,13 @@
     $all("#detail-tabs button").forEach(function (b) {
       b.addEventListener("click", function () {
         detailTab = b.getAttribute("data-tab");
-        detailSig = ""; // rebuild with the tab's remembered range
+        detailSig = ""; // rebuild with the same shared range
         loadDetail();
       });
     });
     $all("#detail-range button").forEach(function (b) {
       b.addEventListener("click", function () {
-        detailRanges[detailTab] = b.getAttribute("data-range");
+        detailRangeValue = b.getAttribute("data-range");
         detailSig = "";
         loadDetail();
       });
@@ -1323,9 +1418,9 @@
     var charts = "";
     if (detailTab === "all") {
       // §17 fixed order: CPU, Memory+Swap (one chart), Network,
-      // Disk Usage, Disk I/O (if any), Load (Misc).
+      // Disk (usage + I/O, one dual-axis chart), Load (Misc).
       charts = cpuChart(hist) + memSwapChart(hist, hi) +
-        netChart(hist) + diskUsageCharts(hist) + diskIoChart(hist) +
+        netChart(hist) + diskChart(hist) +
         loadChart(hist, isWin);
     } else if (detailTab === "cpu") {
       charts = cpuChart(hist);
@@ -1334,7 +1429,7 @@
     } else if (detailTab === "net") {
       charts = netChart(hist);
     } else if (detailTab === "disk") {
-      charts = diskUsageCharts(hist) + diskIoChart(hist) +
+      charts = diskChart(hist) +
         '<section class="card"><h2>' + esc(t("mounts")) + "</h2>" + mountsTable(hist) + "</section>";
     } else if (detailTab === "misc") {
       charts = loadChart(hist, isWin) +
