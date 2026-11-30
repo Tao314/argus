@@ -8,11 +8,26 @@ os.environ["ARGUS_DB_URL"] = "sqlite:///" + tempfile.NamedTemporaryFile(suffix="
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from server.app import app  # noqa: E402
+import pytest  # noqa: E402
+
+from server.app import _current_user, app  # noqa: E402
 from server.db import Base, engine  # noqa: E402
+from server.models import User  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
 client = TestClient(app)
+
+@pytest.fixture(autouse=True)
+def _authed_user():
+    """Overview / detail / history now require login, but test_api runs
+    before test_auth in the same process and shared DB: creating a real
+    user here would close registration and break test_auth's first-user
+    tests. Override the auth dependency instead; no DB user is created."""
+    app.dependency_overrides[_current_user] = lambda: User(
+        tenant_id="default", email="auth-api@example.com", role="admin")
+    yield
+    app.dependency_overrides.pop(_current_user, None)
+
 NOW = datetime.now(timezone.utc).isoformat()
 
 

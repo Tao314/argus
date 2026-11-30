@@ -102,9 +102,9 @@ def test_delete_hides_host_and_report_says_delete():
     assert r.status_code == 200, r.text
     assert r.json() == {"deleted": True, "agent_id": reg["agent_id"]}
     # Gone from the normal overview and detail views.
-    ids = [h["agent_id"] for h in client.get("/api/hosts").json()["hosts"]]
+    ids = [h["agent_id"] for h in client.get("/api/hosts", headers=_auth()).json()["hosts"]]
     assert reg["agent_id"] not in ids
-    assert client.get(f"/api/hosts/{reg['agent_id']}").status_code == 404
+    assert client.get(f"/api/hosts/{reg['agent_id']}", headers=_auth()).status_code == 404
     # Next report is told to self-delete, and no points are stored.
     r2 = _report(reg["agent_id"], token, batch_id="b-del")
     assert r2.status_code == 200, r2.text
@@ -128,7 +128,7 @@ def test_deleted_list_and_cleanup_confirm():
     reg = _register("vps-cleanup")
     token = _first_token(reg)
     client.delete(f"/api/hosts/{reg['agent_id']}", headers=_auth())
-    rows = client.get("/api/hosts?deleted=1").json()["hosts"]
+    rows = client.get("/api/hosts?deleted=1", headers=_auth()).json()["hosts"]
     row = [h for h in rows if h["agent_id"] == reg["agent_id"]]
     assert len(row) == 1 and row[0]["cleanup_confirmed"] is False
     assert row[0]["deleted_at"]
@@ -137,7 +137,7 @@ def test_deleted_list_and_cleanup_confirm():
                     headers={"X-Agent-Token": token})
     assert r.status_code == 200, r.text
     assert r.json() == {"ok": True}
-    rows = client.get("/api/hosts?deleted=1").json()["hosts"]
+    rows = client.get("/api/hosts?deleted=1", headers=_auth()).json()["hosts"]
     row = [h for h in rows if h["agent_id"] == reg["agent_id"]][0]
     assert row["cleanup_confirmed"] is True
     # Confirm is idempotent; a wrong token is rejected.

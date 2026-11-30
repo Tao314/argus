@@ -7,11 +7,33 @@ from datetime import datetime, timezone
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server.app import _desired_version_for, app  # noqa: E402
-from server.db import Base, engine  # noqa: E402
+from server.models import User  # noqa: E402
+from server.security import hash_password  # noqa: E402
+from server.db import Base, SessionLocal, engine  # noqa: E402
 from server.version import APP_VERSION, get_desired_agent_version  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
 client = TestClient(app)
+
+EMAIL = "auth-upg@example.com"
+
+
+def _login_token():
+    db = SessionLocal()
+    if not db.query(User).filter_by(email=EMAIL).one_or_none():
+        db.add(User(tenant_id="default", email=EMAIL,
+                    password_hash=hash_password("Password123"), role="admin"))
+        db.commit()
+    db.close()
+    r = client.post("/api/auth/login",
+                    json={"email": EMAIL, "password": "Password123"})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def _auth():
+    return {"Authorization": f"Bearer {_login_token()}"}
+
 NOW = datetime.now(timezone.utc).isoformat()
 
 
@@ -92,8 +114,8 @@ def test_upgrade_failed_event_is_stored_and_listed(monkeypatch):
     r = _report(reg["agent_id"], reg["bootstrap_token"], "upg-b6",
                 upgrade_status="upgrade_failed:0.2.0")
     assert r.status_code == 200, r.text
-    hosts = client.get("/api/hosts").json()["hosts"]
+    hosts = client.get("/api/hosts", headers=_auth()).json()["hosts"]
     mine = [h for h in hosts if h["agent_id"] == reg["agent_id"]]
     assert mine and mine[0]["upgrade_status"] == "upgrade_failed:0.2.0"
-    detail = client.get(f"/api/hosts/{reg['agent_id']}").json()
+    detail = client.get(f"/api/hosts/{reg['agent_id']}", headers=_auth()).json()
     assert detail["upgrade_status"] == "upgrade_failed:0.2.0"

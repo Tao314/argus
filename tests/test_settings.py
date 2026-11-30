@@ -96,7 +96,7 @@ def test_rename_host():
                    headers=_auth(token))
     assert r.status_code == 200, r.text
     assert r.json()["name"] == "vps-new"
-    row = [h for h in client.get("/api/hosts").json()["hosts"]
+    row = [h for h in client.get("/api/hosts", headers=_auth(token)).json()["hosts"]
            if h["agent_id"] == agent_id][0]
     assert row["name"] == "vps-new"
     # Deleted host cannot be renamed.

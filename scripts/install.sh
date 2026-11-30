@@ -176,13 +176,14 @@ EOF
 fi
 
 echo "验证一次上报成功（最多等 120 秒）..."
+# 只认本台机器的公开状态端点：/api/hosts/{id}/status 只返回本台的
+# last_report_at。旧写法无鉴权拉全量 /api/hosts 再 grep，返回是单行
+# JSON，grep -A2 会匹配到别的机器的 last_report_at 而误报成功。
 for _ in $(seq 1 24); do
     sleep 5
-    if curl -fsSL "$CENTRE/api/hosts" 2>/dev/null | grep -q "\"agent_id\": *\"$AGENT_ID\""; then
-        if curl -fsSL "$CENTRE/api/hosts" 2>/dev/null | grep -A2 "\"agent_id\": *\"$AGENT_ID\"" | grep -q "last_report_at\": *\"[0-9]"; then
-            echo "完成：Agent 已上线，中心端已收到上报。"
-            exit 0
-        fi
+    if curl -fsSL "$CENTRE/api/hosts/$AGENT_ID/status" 2>/dev/null | grep -q "\"last_report_at\": *\"[0-9]"; then
+        echo "完成：Agent 已上线，中心端已收到上报。"
+        exit 0
     fi
     if [ "$HAS_SYSTEMD" -eq 1 ]; then
         if ! systemctl is-active --quiet argus-agent.service; then

@@ -701,6 +701,7 @@ def _latest_batch_points(db: Session, tenant: str, host_id: int):
 
 @app.get("/api/hosts")
 def list_hosts(db: Session = Depends(get_session),
+               user: User = Depends(_current_user),
                deleted: bool = False,
                x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
@@ -782,8 +783,28 @@ def list_hosts(db: Session = Depends(get_session),
             "report_interval_sec": report_sec}
 
 
+@app.get("/api/hosts/{agent_id}/status")
+def host_status(agent_id: str, db: Session = Depends(get_session),
+                x_tenant_id: str | None = Header(default=None)):
+    """Public per-host liveness probe, for the install script only:
+    agent_id / online / last_report_at, the same information the
+    public status page shows. No metrics, no tokens, no login. Unknown
+    or deleted hosts are 404, so the installer can never mistake
+    another host's report for this one's (the old check grepped the
+    whole unauthenticated /api/hosts list and matched other hosts)."""
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    if host.deleted:
+        raise HTTPException(status_code=404, detail="host not found")
+    online = compute_status(host.last_report_at, host.report_interval_sec,
+                            None, None, None) != "Offline"
+    return {"agent_id": host.agent_id, "online": online,
+            "last_report_at": _iso_utc(host.last_report_at)}
+
+
 @app.get("/api/hosts/{agent_id}")
 def host_detail(agent_id: str, db: Session = Depends(get_session),
+                user: User = Depends(_current_user),
                 x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
     host = _get_host(db, tenant, agent_id)
@@ -861,6 +882,7 @@ HISTORY_METRICS = (
 @app.get("/api/hosts/{agent_id}/history")
 def host_history(agent_id: str, range: str = "3h",
                  db: Session = Depends(get_session),
+                 user: User = Depends(_current_user),
                  x_tenant_id: str | None = Header(default=None)):
     """History series for the detail charts, over real stored points only.
 

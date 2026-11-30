@@ -11,10 +11,32 @@ os.environ.setdefault("ARGUS_DB_URL",
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server.app import app  # noqa: E402
-from server.db import Base, engine  # noqa: E402
+from server.models import User  # noqa: E402
+from server.security import hash_password  # noqa: E402
+from server.db import Base, SessionLocal, engine  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
 client = TestClient(app)
+
+EMAIL = "auth-play@example.com"
+
+
+def _login_token():
+    db = SessionLocal()
+    if not db.query(User).filter_by(email=EMAIL).one_or_none():
+        db.add(User(tenant_id="default", email=EMAIL,
+                    password_hash=hash_password("Password123"), role="admin"))
+        db.commit()
+    db.close()
+    r = client.post("/api/auth/login",
+                    json={"email": EMAIL, "password": "Password123"})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def _auth():
+    return {"Authorization": f"Bearer {_login_token()}"}
+
 BASE = datetime.now(timezone.utc)
 
 
@@ -48,7 +70,7 @@ def _points(prefix, cpus):
 
 
 def _row(agent_id):
-    rows = client.get("/api/hosts").json()["hosts"]
+    rows = client.get("/api/hosts", headers=_auth()).json()["hosts"]
     return [h for h in rows if h["agent_id"] == agent_id][0]
 
 

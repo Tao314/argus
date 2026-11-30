@@ -9,10 +9,32 @@ os.environ["ARGUS_DB_URL"] = "sqlite:///" + tempfile.NamedTemporaryFile(suffix="
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server.app import app  # noqa: E402
-from server.db import Base, engine  # noqa: E402
+from server.models import User  # noqa: E402
+from server.security import hash_password  # noqa: E402
+from server.db import Base, SessionLocal, engine  # noqa: E402
 
 Base.metadata.create_all(bind=engine)
 client = TestClient(app)
+
+EMAIL = "auth-hist@example.com"
+
+
+def _login_token():
+    db = SessionLocal()
+    if not db.query(User).filter_by(email=EMAIL).one_or_none():
+        db.add(User(tenant_id="default", email=EMAIL,
+                    password_hash=hash_password("Password123"), role="admin"))
+        db.commit()
+    db.close()
+    r = client.post("/api/auth/login",
+                    json={"email": EMAIL, "password": "Password123"})
+    assert r.status_code == 200, r.text
+    return r.json()["token"]
+
+
+def _auth():
+    return {"Authorization": f"Bearer {_login_token()}"}
+
 NOW = datetime.now(timezone.utc)
 
 
@@ -50,7 +72,7 @@ def test_history_range_filter_and_stats():
     start = NOW - timedelta(hours=2, minutes=30)
     r = _report(reg["agent_id"], token, "h1", _pts(start, 600, 16))
     assert r.status_code == 200, r.text
-    h3 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h")
+    h3 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h", headers=_auth())
     assert h3.status_code == 200, h3.text
     d3 = h3.json()
     assert d3["range"] == "3h"
@@ -60,7 +82,7 @@ def test_history_range_filter_and_stats():
     assert st["max"] == 25.0
     assert abs(st["avg"] - 17.5) < 1e-9  # mean of 10..25
     # 1h range: only the last 6 points (within the last hour).
-    h1 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=1h")
+    h1 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=1h", headers=_auth())
     d1 = h1.json()
     assert len(d1["points"]) == 6
     assert d1["stats"]["cpu_pct"]["current"] == 25.0
@@ -86,7 +108,7 @@ def test_history_two_minute_buckets():
         # persistent agent token; later batches must use it.
         if r.json().get("agent_token"):
             token = r.json()["agent_token"]
-    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h", headers=_auth()).json()
     # 120 s buckets: 3h / 120s = 90 points (89-91, epoch alignment).
     assert d["bucket_sec"] == 120
     assert 89 <= len(d["points"]) <= 91
@@ -101,16 +123,16 @@ def test_history_two_minute_buckets():
     assert d["stats"]["cpu_pct"]["max"] == 139.0  # 20 + 119
     assert d["stats"]["cpu_pct"]["current"] == 139.0
     # Long range: bucket widens past 120 s so points stay <= 500.
-    d24 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=24h").json()
+    d24 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=24h", headers=_auth()).json()
     assert d24["bucket_sec"] == 173  # ceil(86400 / 500)
     assert len(d24["points"]) <= 500
 
 
 def test_history_errors_and_empty():
     reg = _register("vps-hist-3")
-    assert client.get(f"/api/hosts/{reg['agent_id']}/history?range=9h").status_code == 400
-    assert client.get("/api/hosts/agt_nope/history").status_code == 404
-    d = client.get(f"/api/hosts/{reg['agent_id']}/history").json()
+    assert client.get(f"/api/hosts/{reg['agent_id']}/history?range=9h", headers=_auth()).status_code == 400
+    assert client.get("/api/hosts/agt_nope/history", headers=_auth()).status_code == 404
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history", headers=_auth()).json()
     assert d["points"] == []
     assert d["stats"]["cpu_pct"] == {"current": None, "avg": None, "max": None}
     assert d["mounts"] == []
@@ -128,7 +150,7 @@ def test_history_disk_mounts_per_mount():
                               {"mount": "/data", "pct": 60.0 + i, "used_gb": 300.0, "total_gb": 500.0}]})
     r = _report(reg["agent_id"], token, "dm1", pts)
     assert r.status_code == 200, r.text
-    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    d = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h", headers=_auth()).json()
     assert {m["mount"] for m in d["disk_mounts"]} == {"/", "/data"}
     root = [m for m in d["disk_mounts"] if m["mount"] == "/"][0]
     assert len(root["points"]) == 8
@@ -146,7 +168,7 @@ def test_host_info_and_ip_in_detail():
     r = _report(reg["agent_id"], reg["bootstrap_token"], "hi1",
                 _pts(NOW - timedelta(minutes=5), 10, 2), host_info=hi)
     assert r.status_code == 200, r.text
-    d = client.get(f"/api/hosts/{reg['agent_id']}").json()
+    d = client.get(f"/api/hosts/{reg['agent_id']}", headers=_auth()).json()
     assert d["host_info"]["hostname"] == "web-01"
     assert d["host_info"]["cpu_model"] == "Intel Xeon"
     assert d["host_info"]["cpu_cores"] == 4

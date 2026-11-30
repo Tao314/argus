@@ -76,9 +76,11 @@ Write-Host "验证一次上报成功（最多等 120 秒）..."
 for ($i = 0; $i -lt 24; $i++) {
     Start-Sleep -Seconds 5
     try {
-        $Hosts = Invoke-RestMethod -Uri "$Centre/api/hosts" -TimeoutSec 10
-        $Me = $Hosts.hosts | Where-Object { $_.agent_id -eq $AgentId }
-        if ($Me -and $Me.last_report_at) { Write-Host "完成：Agent 已上线，中心端已收到上报。"; exit 0 }
+        # 只认本台机器的公开状态端点：/api/hosts/{id}/status 只返回本台的
+        # last_report_at。旧写法拉全量 /api/hosts 再按 agent_id 过滤，
+        # /api/hosts 现已要求登录，无鉴权会直接 401。
+        $Status = Invoke-RestMethod -Uri "$Centre/api/hosts/$AgentId/status" -TimeoutSec 10
+        if ($Status.last_report_at) { Write-Host "完成：Agent 已上线，中心端已收到上报。"; exit 0 }
     } catch { }
     if ((Get-Service -Name $ServiceName).Status -ne "Running") { throw "ArgusAgent 服务未运行。" }
 }
