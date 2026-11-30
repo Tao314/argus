@@ -353,12 +353,14 @@
       if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
     });
   }
-  // Public overview: same cards, read-only, no login. Rows carry no
-  // points, so the cards show the latest values and the 1 s tick
-  // leaves them alone (syncPlayback paints scalars when points are
-  // empty). A dead link shows one plain error, never a login form.
+  // Public overview: same cards, read-only, no login. Rows carry the
+  // latest batch's points (same shape as the overview), so
+  // syncPlayback plays them back at 1 s exactly like the logged-in
+  // overview; offline cards keep last-known values and never play.
+  // A dead link shows one plain error, never a login form.
   function loadPublic() {
     api("/api/public/" + encodeURIComponent(publicToken) + "/hosts").then(function (data) {
+      applyPollInterval(data.sample_interval_sec, loadPublic);
       renderOverview(data.hosts || [], false);
       syncPlayback(data.hosts || []);
     }).catch(function () {
@@ -570,7 +572,7 @@
     if (xb) xb.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
-  /* ---------- 1 s interpolated playback (overview only) ----------
+  /* ---------- 1 s interpolated playback (overview + public) ----------
    * The Agent samples every sample interval (default 10 s) but reports
    * one batch per report interval (default 120 s), so without playback
    * the numbers would only move once per batch. The backend returns the
@@ -745,7 +747,8 @@
    * detail page shows HISTORY, never a live tick. Curves are drawn
    * once from the real points the history endpoint returns; numbers
    * only change when a new report batch arrives. No 1 s interpolation,
-   * no moving dot, no process sliding — the overview card is the only
+   * no moving dot, no process sliding — the overview card (and the
+   * public card, which plays the same latest batch) is the only
    * place that moves every second. Missing stretches break the line
    * (never bridged, never zero-filled); unsupported metrics are not
    * shown at all. Offline keeps its history; the page is not greyed.

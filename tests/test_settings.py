@@ -4,6 +4,7 @@ test_api (same process); users are created directly in the DB with
 unique emails so the tests do not depend on test_auth's admin."""
 import os
 import tempfile
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 os.environ.setdefault("ARGUS_DB_URL",
@@ -46,6 +47,26 @@ def _register_host(name="vps-settings"):
     r = client.post("/api/hosts", json={"name": name, "os": "Linux", "arch": "x86_64"})
     assert r.status_code == 201, r.text
     return r.json()
+
+
+def _report(agent_id, token, batch_id, points):
+    return client.post(f"/api/hosts/{agent_id}/report",
+                       json={"batch_id": batch_id, "agent_version": "0.1.0",
+                             "points": points, "processes": []},
+                       headers={"X-Agent-Token": token})
+
+
+def _points(cpus):
+    base = datetime.now(timezone.utc)
+    return [{"ts": (base + timedelta(seconds=i * 10)).isoformat(),
+             "cpu_pct": c, "mem_pct": 40.0 + i,
+             "load1": 0.1 * (i + 1), "load5": 0.2 * (i + 1),
+             "load15": 0.3 * (i + 1),
+             "net_rx_mbps": 1.5 * (i + 1), "net_tx_mbps": 0.5 * (i + 1),
+             "uptime_sec": 1000 + i * 10,
+             "disks": [{"mount": "/", "pct": 20.0 + i, "used_gb": 16.0,
+                        "total_gb": 80.0}]}
+            for i, c in enumerate(cpus)]
 
 
 def _send_change_code(token, email):
@@ -204,11 +225,28 @@ def test_public_page():
     # Public hosts without login: basics only, no sensitive fields.
     r = client.get(f"/api/public/{token}/hosts")
     assert r.status_code == 200, r.text
+    assert r.json()["sample_interval_sec"] == 10
     row = [h for h in r.json()["hosts"]
            if h["agent_id"] == reg["agent_id"]][0]
     assert row["name"] == "vps-public" and row["status"] == "Offline"
     for forbidden in ("last_report_ip", "agent_version", "processes",
-                      "points", "cpu_cores", "cpu_model", "upgrade_status"):
+                      "cpu_cores", "cpu_model", "upgrade_status"):
+        assert forbidden not in row, forbidden
+    # After a report the public row carries the latest batch's points
+    # (same shape as the overview) so the public card can play back
+    # at 1 s — and nothing else sensitive.
+    r = _report(reg["agent_id"], reg["bootstrap_token"], "b1",
+                _points([10.0, 20.0, 30.0]))
+    assert r.status_code == 200, r.text
+    row = [h for h in client.get(f"/api/public/{token}/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    assert row["status"] == "Normal"
+    assert row["batch_id"] == "b1"
+    assert [p["cpu_pct"] for p in row["points"]] == [10.0, 20.0, 30.0]
+    assert [p["disk_pct"] for p in row["points"]] == [20.0, 21.0, 22.0]
+    assert [round(p["load1"], 2) for p in row["points"]] == [0.1, 0.2, 0.3]
+    for forbidden in ("last_report_ip", "agent_version", "processes",
+                      "cpu_cores", "cpu_model", "upgrade_status"):
         assert forbidden not in row, forbidden
     # The public page itself loads without login.
     r = client.get(f"/public/{token}")

@@ -986,7 +986,10 @@ def host_history(agent_id: str, range: str = "3h",
 # A valid token proves the tenant enabled the page; a wrong token,
 # or a disabled page, is a plain 404 — never a hint that the tenant
 # or the token exists. The rows carry status + basic metrics only:
-# no IP, no Agent version, no processes, no specs, no history points.
+# no IP, no Agent version, no processes, no specs. The latest batch's
+# points ride along (same shape as the overview, latest batch only),
+# so the public cards play back at 1 s like the overview; nothing
+# older is exposed.
 def _public_host_rows(db: Session, tenant: str):
     now = datetime.now(timezone.utc)
     hosts = db.execute(
@@ -1012,6 +1015,10 @@ def _public_host_rows(db: Session, tenant: str):
             "load5": latest["load5"] if latest else None,
             "load15": latest["load15"] if latest else None,
             "uptime_sec": latest["uptime_sec"] if latest else None,
+            # Latest batch id + its points, for the public cards' 1 s
+            # playback — same shape as the overview, latest batch only.
+            "batch_id": _batch_id,
+            "points": points,
             "last_report_at": _iso_utc(host.last_report_at),
         })
     rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
@@ -1024,7 +1031,10 @@ def public_hosts(token: str, db: Session = Depends(get_session)):
     tenant = find_public_tenant(db, token)
     if tenant is None or not get_system_settings(db, tenant)["public_enabled"]:
         raise HTTPException(status_code=404, detail="not found")
-    return {"hosts": _public_host_rows(db, tenant)}
+    sample_sec, report_sec = get_intervals(db, tenant)
+    return {"hosts": _public_host_rows(db, tenant),
+            "sample_interval_sec": sample_sec,
+            "report_interval_sec": report_sec}
 
 
 @app.get("/public/{token}")
