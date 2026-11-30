@@ -36,8 +36,8 @@ class Host(Base):
     upgrade_status: Mapped[str] = mapped_column(String(64), default="")
     restart_count: Mapped[int] = mapped_column(Integer, default=0)
     spool_backlog: Mapped[int] = mapped_column(Integer, default=0)
-    report_interval_sec: Mapped[int] = mapped_column(Integer, default=60)
-    sample_interval_sec: Mapped[int] = mapped_column(Integer, default=5)
+    report_interval_sec: Mapped[int] = mapped_column(Integer, default=120)
+    sample_interval_sec: Mapped[int] = mapped_column(Integer, default=10)
     last_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Lifecycle (Phase 5): soft-delete only, never a physical row delete.
     # deleted = user asked to delete; the Agent self-deletes on its next
@@ -117,6 +117,14 @@ class ProcessPoint(Base):
     name: Mapped[str] = mapped_column(String(128))
     cpu_pct: Mapped[float] = mapped_column(Float)
     mem_mb: Mapped[float] = mapped_column(Float)
+
+
+class Setting(Base):
+    """Centre settings, key/value per tenant (e.g. sample/report intervals)."""
+    __tablename__ = "settings"
+    tenant_id: Mapped[str] = mapped_column(String(64), primary_key=True, default=DEFAULT_TENANT)
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    value: Mapped[str] = mapped_column(String(256), default="")
 
 
 class User(Base):

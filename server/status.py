@@ -24,7 +24,7 @@ def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
     if last.tzinfo is None:
         last = last.replace(tzinfo=timezone.utc)
     gap = (now - last).total_seconds()
-    if gap > max(OFFLINE_AFTER_SEC, 3 * (report_interval_sec or 60)):
+    if gap > max(OFFLINE_AFTER_SEC, 3 * (report_interval_sec or 120)):
         return "Offline"
     for value, warn, crit in ((cpu, WARN_CPU, CRIT_CPU),
                               (mem, WARN_MEM, CRIT_MEM),

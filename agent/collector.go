@@ -77,11 +77,11 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 	var failed []string
 	now := time.Now().UTC()
 	s := metricSample{TS: now, Disks: []diskSample{}}
-	interval := 5.0
+	interval := 10.0
 	if !c.lastSampleAt.IsZero() {
 		interval = now.Sub(c.lastSampleAt).Seconds()
 		if interval <= 0 {
-			interval = 5
+			interval = 10
 		}
 	}
 	c.lastSampleAt = now

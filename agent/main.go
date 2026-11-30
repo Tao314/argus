@@ -1,5 +1,5 @@
 // Argus Agent: Go single binary (CGO_ENABLED=0).
-// Samples locally every 5s (default), reports one batch per minute (default)
+// Samples locally every 10s (default), reports one batch every 2 minutes (default)
 // to the centre. Centre URL is NEVER hard-coded: it comes from the config
 // file written by install.sh / install.ps1, or -centre flag, or the
 // ARGUS_CENTRE_URL environment variable. No default domain exists.
@@ -54,8 +54,8 @@ type State struct {
 func defaultConfig() Config {
 	return Config{
 		CentreURL:         "",
-		SampleIntervalSec: 5,
-		ReportIntervalSec: 60,
+		SampleIntervalSec: 10,
+		ReportIntervalSec: 120,
 		SpoolDir:          "/var/lib/argus-agent/spool",
 		StateFile:         "/var/lib/argus-agent/state.json",
 	}
@@ -76,15 +76,8 @@ func loadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
-// saveToken persists a newly issued persistent agent token atomically.
-// The bootstrap token is one-time; the centre returns the persistent one
-// in the first report response.
-func saveToken(path, token string) error {
-	cfg, err := loadConfig(path)
-	if err != nil {
-		return err
-	}
-	cfg.Token = token
+// saveConfig persists the whole config atomically (0600).
+func saveConfig(path string, cfg Config) error {
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
@@ -94,6 +87,18 @@ func saveToken(path, token string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// saveToken persists a newly issued persistent agent token atomically.
+// The bootstrap token is one-time; the centre returns the persistent one
+// in the first report response.
+func saveToken(path, token string) error {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return err
+	}
+	cfg.Token = token
+	return saveConfig(path, cfg)
 }
 
 func loadState(path string) State {
@@ -145,6 +150,19 @@ type reportResponse struct {
 	AgentToken     string `json:"agent_token"`
 	DesiredVersion string `json:"desired_version"`
 	Action         string `json:"action"` // "none" normally, "delete" = self-delete
+	// Global intervals from the centre (0 = older centre, ignore).
+	SampleIntervalSec int `json:"sample_interval_sec"`
+	ReportIntervalSec int `json:"report_interval_sec"`
+}
+
+// validIntervals enforces the centre's rules: sample 2-60 s, report
+// 30-300 s, report a whole multiple of sample. Anything else is
+// ignored, never applied.
+func validIntervals(sample, report int) bool {
+	if sample < 2 || sample > 60 || report < 30 || report > 300 {
+		return false
+	}
+	return report%sample == 0
 }
 
 // sendCleanupConfirm is the Agent's last message before self-deleting:
@@ -243,11 +261,11 @@ func main() {
 			"set them in the config file, with -centre/-agent-id/-token, " +
 			"or ARGUS_CENTRE_URL; no default centre exists")
 	}
-	if cfg.SampleIntervalSec <= 0 {
-		cfg.SampleIntervalSec = 5
-	}
-	if cfg.ReportIntervalSec <= 0 {
-		cfg.ReportIntervalSec = 60
+	if !validIntervals(cfg.SampleIntervalSec, cfg.ReportIntervalSec) {
+		log.Printf("invalid intervals in config (sample=%d report=%d), using defaults 10/120",
+			cfg.SampleIntervalSec, cfg.ReportIntervalSec)
+		cfg.SampleIntervalSec = 10
+		cfg.ReportIntervalSec = 120
 	}
 
 	state := loadState(cfg.StateFile)
@@ -267,10 +285,29 @@ func main() {
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 
-	sampleTick := time.NewTicker(time.Duration(cfg.SampleIntervalSec) * time.Second)
-	reportTick := time.NewTicker(time.Duration(cfg.ReportIntervalSec) * time.Second)
-	defer sampleTick.Stop()
-	defer reportTick.Stop()
+	// Tickers are rebuilt when the centre sends new intervals (see
+	// flush below). select re-reads the channel operands every
+	// iteration, so swapping the tickers is safe.
+	var sampleTick, reportTick *time.Ticker
+	startTickers := func() {
+		if sampleTick != nil {
+			sampleTick.Stop()
+		}
+		if reportTick != nil {
+			reportTick.Stop()
+		}
+		sampleTick = time.NewTicker(time.Duration(cfg.SampleIntervalSec) * time.Second)
+		reportTick = time.NewTicker(time.Duration(cfg.ReportIntervalSec) * time.Second)
+	}
+	startTickers()
+	defer func() {
+		if sampleTick != nil {
+			sampleTick.Stop()
+		}
+		if reportTick != nil {
+			reportTick.Stop()
+		}
+	}()
 
 	var points []metricSample
 	var failed []string
@@ -325,6 +362,24 @@ func main() {
 				cfg.Token = resp.AgentToken
 				if err := saveToken(*configPath, resp.AgentToken); err != nil {
 					log.Printf("save issued token: %v", err)
+				}
+			}
+			// Centre-sent intervals: apply them now, persist locally so
+			// a restart keeps them. Invalid values (or an older centre
+			// sending 0) are ignored, never applied.
+			if validIntervals(resp.SampleIntervalSec, resp.ReportIntervalSec) &&
+				(resp.SampleIntervalSec != cfg.SampleIntervalSec ||
+					resp.ReportIntervalSec != cfg.ReportIntervalSec) {
+				next := cfg
+				next.SampleIntervalSec = resp.SampleIntervalSec
+				next.ReportIntervalSec = resp.ReportIntervalSec
+				if err := saveConfig(*configPath, next); err != nil {
+					log.Printf("save intervals: %v", err)
+				} else {
+					cfg = next
+					log.Printf("intervals updated by centre: sample=%ds report=%ds",
+						cfg.SampleIntervalSec, cfg.ReportIntervalSec)
+					startTickers()
 				}
 			}
 			state.LastReportAt = time.Now().UTC()

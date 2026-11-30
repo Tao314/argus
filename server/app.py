@@ -19,9 +19,11 @@ from .models import (
     User, UserSession,
 )
 from .schemas import (
-    AdminCreateUserRequest, HostCreate, HostRegistered, LoginRequest,
-    RegisterRequest, SendCodeRequest, TokenOut, UserOut, ReportBatch,
+    AdminCreateUserRequest, HostCreate, HostRegistered, IntervalSettings,
+    LoginRequest, RegisterRequest, SendCodeRequest, TokenOut, UserOut,
+    ReportBatch,
 )
+from .settings import get_intervals, set_intervals, validate_intervals
 from .security import (
     hash_password, install_command, new_agent_id, new_token, token_hash,
     token_matches, verify_password,
@@ -238,6 +240,32 @@ def admin_create_user(body: AdminCreateUserRequest,
     return _user_out(user)
 
 
+@app.get("/api/settings/intervals", response_model=IntervalSettings)
+def get_interval_settings(db: Session = Depends(get_session),
+                          user: User = Depends(_current_user),
+                          x_tenant_id: str | None = Header(default=None)):
+    """Global Agent intervals (any logged-in user can read)."""
+    sample, report = get_intervals(db, _tenant(x_tenant_id))
+    return IntervalSettings(sample_interval_sec=sample,
+                            report_interval_sec=report)
+
+
+@app.put("/api/settings/intervals", response_model=IntervalSettings)
+def put_interval_settings(body: IntervalSettings,
+                          db: Session = Depends(get_session),
+                          admin: User = Depends(_require_admin),
+                          x_tenant_id: str | None = Header(default=None)):
+    """Set the global Agent intervals (admin only). Agents pick the new
+    values up in their next report response; illegal values are
+    rejected with a reason, never stored."""
+    err = validate_intervals(body.sample_interval_sec, body.report_interval_sec)
+    if err is not None:
+        raise HTTPException(status_code=400, detail=err)
+    set_intervals(db, _tenant(x_tenant_id),
+                  body.sample_interval_sec, body.report_interval_sec)
+    return body
+
+
 @app.post("/api/hosts", response_model=HostRegistered, status_code=201)
 def register_host(body: HostCreate, request: Request,
                   db: Session = Depends(get_session),
@@ -277,11 +305,16 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     tenant = _tenant(x_tenant_id)
     host = _get_host(db, tenant, agent_id)
     issued = _authenticate(host, x_agent_token)
+    # Effective global intervals: the Agent applies them on its next
+    # report (and persists them locally). Sent on every response, even
+    # for deleted / duplicate reports.
+    sample_sec, report_sec = get_intervals(db, tenant)
     if host.deleted:
         # Deleted host: no points stored, tell the Agent to self-delete.
         db.commit()  # persist any bootstrap consumption above
         return {"accepted": False, "duplicate": False, "points_stored": 0,
                 "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+                "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
                 "action": "delete"}
     existing = db.execute(
         select(MetricBatch).where(MetricBatch.tenant_id == tenant,
@@ -292,6 +325,7 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
         db.commit()  # persist bootstrap consumption, not the duplicate points
         return {"accepted": True, "duplicate": True, "points_stored": 0,
                 "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+                "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
                 "action": "none"}
     now = datetime.now(timezone.utc)
     db.add(MetricBatch(tenant_id=tenant, host_id=host.id,
@@ -328,6 +362,10 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
                             name=proc.name, cpu_pct=proc.cpu_pct, mem_mb=proc.mem_mb))
     host.last_report_at = now
     host.agent_version = body.agent_version or host.agent_version
+    # Remember the intervals this host was told to use, so the offline
+    # threshold (3 x report interval) follows the global setting.
+    host.sample_interval_sec = sample_sec
+    host.report_interval_sec = report_sec
     if body.upgrade_status.startswith("upgrade_failed:"):
         # The Agent rolled back after a bad upgrade; keep the event so
         # the operator can see it in the host list/detail.
@@ -337,6 +375,7 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     db.commit()
     return {"accepted": True, "duplicate": False, "points_stored": stored,
             "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+            "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "none"}
 
 
@@ -403,12 +442,41 @@ def cleanup_confirm(agent_id: str, db: Session = Depends(get_session),
     return {"ok": True}
 
 
-def _latest_point(db: Session, tenant: str, host_id: int):
-    return db.execute(
-        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
-                                  MetricPoint.host_id == host_id)
-        .order_by(MetricPoint.ts.desc()).limit(1)
+def _latest_batch_points(db: Session, tenant: str, host_id: int):
+    """Points of the host's latest report batch, oldest first (<=12).
+
+    The Agent samples every 10 s but reports once every 2 minutes, so the
+    overview only sees a new latest value once every 2 minutes. Returning the
+    whole latest batch lets the frontend play the points back one per
+    sample interval, so the card looks live between reports. No points
+    are invented here: only stored samples, in stored order.
+
+    The latest batch is the most recently *received* one (MetricBatch
+    received order), not the one holding the max timestamp: two batches
+    can share timestamps, and a spooled re-send must not outrank a
+    newer batch."""
+    batch = db.execute(
+        select(MetricBatch).where(MetricBatch.tenant_id == tenant,
+                                  MetricBatch.host_id == host_id)
+        .order_by(MetricBatch.received_at.desc(), MetricBatch.id.desc())
+        .limit(1)
     ).scalar_one_or_none()
+    if batch is None:
+        return None, []
+    pts = db.execute(
+        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
+                                  MetricPoint.host_id == host_id,
+                                  MetricPoint.batch_id == batch.batch_id)
+        .order_by(MetricPoint.ts.asc(), MetricPoint.id.asc()).limit(12)
+    ).scalars().all()
+    return batch.batch_id, [{
+        "ts": p.ts.isoformat() if p.ts else None,
+        "cpu_pct": p.cpu_pct, "mem_pct": p.mem_pct,
+        "disk_pct": p.disk_pct, "disk_mount": p.disk_mount,
+        "net_rx_mbps": p.net_rx_mbps, "net_tx_mbps": p.net_tx_mbps,
+        "load1": p.load1, "load5": p.load5, "load15": p.load15,
+        "uptime_sec": p.uptime_sec,
+    } for p in pts]
 
 
 @app.get("/api/hosts")
@@ -417,16 +485,34 @@ def list_hosts(db: Session = Depends(get_session),
                x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
     now = datetime.now(timezone.utc)
+    sample_sec, report_sec = get_intervals(db, tenant)
     hosts = db.execute(
         select(Host).where(Host.tenant_id == tenant,
                            Host.deleted == deleted)
         .order_by(Host.created_at)).scalars().all()
     rows = []
     for host in hosts:
-        latest = _latest_point(db, tenant, host.id)
-        cpu = latest.cpu_pct if latest else None
-        mem = latest.mem_pct if latest else None
-        disk = latest.disk_pct if latest else None
+        batch_id, points = _latest_batch_points(db, tenant, host.id)
+        # Top processes of the latest batch (per-batch snapshot, not
+        # per-sample history): the detail page interpolates these
+        # between two real snapshots, never invents rows.
+        procs = []
+        if batch_id:
+            procs = [{"pid": p.pid, "name": p.name,
+                      "cpu_pct": p.cpu_pct, "mem_mb": p.mem_mb}
+                     for p in db.execute(
+                         select(ProcessPoint).where(
+                             ProcessPoint.tenant_id == tenant,
+                             ProcessPoint.host_id == host.id,
+                             ProcessPoint.batch_id == batch_id)
+                         .order_by(ProcessPoint.cpu_pct.desc())
+                     ).scalars().all()]
+        # Latest scalars come from the last point of the latest batch,
+        # so they always agree with the points being played back.
+        latest = points[-1] if points else None
+        cpu = latest["cpu_pct"] if latest else None
+        mem = latest["mem_pct"] if latest else None
+        disk = latest["disk_pct"] if latest else None
         status = compute_status(host.last_report_at, host.report_interval_sec,
                                 cpu, mem, disk, now=now)
         rows.append({
@@ -434,13 +520,20 @@ def list_hosts(db: Session = Depends(get_session),
             "arch": host.arch, "status": status,
             "metric_scope": host.metric_scope,  # 'container' = local only, never host
             "cpu_pct": cpu, "mem_pct": mem,
-            "disk_pct": disk, "disk_mount": latest.disk_mount if latest else None,
-            "net_rx_mbps": latest.net_rx_mbps if latest else None,
-            "net_tx_mbps": latest.net_tx_mbps if latest else None,
-            "load1": latest.load1 if latest else None,
-            "uptime_sec": latest.uptime_sec if latest else None,
+            "disk_pct": disk, "disk_mount": latest["disk_mount"] if latest else None,
+            "net_rx_mbps": latest["net_rx_mbps"] if latest else None,
+            "net_tx_mbps": latest["net_tx_mbps"] if latest else None,
+            "load1": latest["load1"] if latest else None,
+            "load5": latest["load5"] if latest else None,
+            "load15": latest["load15"] if latest else None,
+            "uptime_sec": latest["uptime_sec"] if latest else None,
             "agent_version": host.agent_version,
             "upgrade_status": host.upgrade_status,
+            # Latest batch id + its points, for the overview's 10 s
+            # playback. Empty when the host never reported.
+            "batch_id": batch_id,
+            "points": points,
+            "processes": procs,
             "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
             "deleted": host.deleted,
             "deleted_at": host.deleted_at.isoformat() if host.deleted_at else None,
@@ -448,7 +541,9 @@ def list_hosts(db: Session = Depends(get_session),
         })
     rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
                              r["last_report_at"] or ""))
-    return {"hosts": rows, "total": len(rows)}
+    return {"hosts": rows, "total": len(rows),
+            "sample_interval_sec": sample_sec,
+            "report_interval_sec": report_sec}
 
 
 @app.get("/api/hosts/{agent_id}")

@@ -9,6 +9,51 @@ import (
 	"time"
 )
 
+func TestValidIntervals(t *testing.T) {
+	for _, tc := range []struct {
+		s, r int
+		want bool
+	}{
+		{5, 60, true}, {2, 30, true}, {60, 300, true}, {7, 70, true},
+		{1, 60, false}, {61, 60, false}, {5, 29, false}, {5, 301, false},
+		{7, 50, false}, {0, 0, false}, {5, 0, false},
+	} {
+		if got := validIntervals(tc.s, tc.r); got != tc.want {
+			t.Fatalf("validIntervals(%d,%d) = %v, want %v", tc.s, tc.r, got, tc.want)
+		}
+	}
+}
+
+func TestSaveConfigRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	cfg := defaultConfig()
+	cfg.CentreURL = "https://example.invalid"
+	cfg.AgentID = "agt_x"
+	cfg.Token = "tok"
+	cfg.SampleIntervalSec = 2
+	cfg.ReportIntervalSec = 30
+	if err := saveConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	back, err := loadConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back.SampleIntervalSec != 2 || back.ReportIntervalSec != 30 ||
+		back.Token != "tok" || back.AgentID != "agt_x" {
+		t.Fatalf("round trip mismatch: %+v", back)
+	}
+	// saveToken must not clobber the intervals.
+	if err := saveToken(path, "tok2"); err != nil {
+		t.Fatal(err)
+	}
+	back, _ = loadConfig(path)
+	if back.Token != "tok2" || back.SampleIntervalSec != 2 || back.ReportIntervalSec != 30 {
+		t.Fatalf("saveToken clobbered intervals: %+v", back)
+	}
+}
+
 func TestCollectorDoesNotCrash(t *testing.T) {
 	c := newCollector()
 	sample, failed, procs := c.sample()
@@ -161,7 +206,7 @@ func TestConfigLoadAndEnvOverride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.SampleIntervalSec != 5 || cfg.ReportIntervalSec != 60 {
+	if cfg.SampleIntervalSec != 10 || cfg.ReportIntervalSec != 120 {
 		t.Fatalf("defaults wrong: %+v", cfg)
 	}
 	if cfg.CentreURL != "" {

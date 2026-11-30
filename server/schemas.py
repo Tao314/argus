@@ -82,6 +82,13 @@ class LoginRequest(BaseModel):
     password: str = Field(min_length=1, max_length=128)
 
 
+class IntervalSettings(BaseModel):
+    """Global Agent intervals. Sample 2-60 s, report 30-300 s, and the
+    report interval must be a whole multiple of the sample interval."""
+    sample_interval_sec: int
+    report_interval_sec: int
+
+
 class AdminCreateUserRequest(BaseModel):
     email: str
     password: str = Field(min_length=8, max_length=128)

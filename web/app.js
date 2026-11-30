@@ -1,8 +1,21 @@
 /* Argus v1.0 web — pure static, no build, no CDN.
  * Real backend fields only (server/app.py):
  *  GET  /api/hosts            -> {hosts:[{agent_id,name,os,arch,status,metric_scope,
- *    cpu_pct,mem_pct,disk_pct,disk_mount,net_rx_mbps,net_tx_mbps,load1,
- *    uptime_sec,agent_version,last_report_at}], total}
+ *    cpu_pct,mem_pct,disk_pct,disk_mount,net_rx_mbps,net_tx_mbps,load1,load5,load15,
+ *    uptime_sec,agent_version,last_report_at,batch_id,
+ *    points:[{ts,cpu_pct,mem_pct,disk_pct,disk_mount,net_rx_mbps,net_tx_mbps,
+ *    load1,load5,load15,uptime_sec}]}], total}
+ *    points = the latest report batch (<=12), oldest first; the overview
+ *    plays it back so the card looks live between the Agent's reports
+ *    (default 10 s sample, 120 s report, 12 real points per batch).
+ *    Playback is 1 s interpolation: between two adjacent real points the
+ *    displayed value moves one linear step per second; a real point is
+ *    always shown exactly when its time comes, the last real point is
+ *    held when the batch runs out, and nothing is ever extrapolated.
+ *    The 1 s movement is display interpolation only -- the real
+ *    measurement is still one sample per sample interval (default 10 s).
+ *    Load shows all three values.
+ *    processes = Top processes of the latest batch (per-batch snapshot).
  *  GET  /api/hosts/{id}       -> {agent_id,name,os,arch,status,metric_scope,
  *    agent_version,restart_count,spool_backlog,last_report_at,
  *    cpu:{avg,max,latest,p95},
@@ -24,11 +37,24 @@
   var t = function (k) { return window.I18N.t(k); };
   var TOKEN_KEY = "argus_token";
   var ALERT_KEY = "argus_alert_settings";
-  var POLL_MS = 5000;
+  // Fetch interval, in ms. Follows the centre's sample interval
+  // (GET /api/hosts returns it); defaults to the 10 s sample interval.
+  var pollMs = 10000;
+  // Display step, in ms. Fixed at 1 s and decoupled from the sample
+  // interval: between two real points we interpolate DISPLAY_MS steps.
+  var DISPLAY_MS = 1000;
+  // Current sample interval in seconds (from the latest /api/hosts).
+  var sampleSec = 10;
   var STATUS_ORDER = { Offline: 0, Critical: 1, Warning: 2, Normal: 3 };
   var STATUS_ICON = { Normal: "✓", Warning: "⚠", Critical: "✖", Offline: "⊘" };
   var STATUS_CLASS = { Normal: "normal", Warning: "warning", Critical: "critical", Offline: "offline" };
   var pollTimer = null;
+  var displayTimer = null;
+  var currentView = "login";
+  var overviewSig = ""; // host set + statuses; rebuild cards only when it changes
+  var playback = {}; // agent_id -> {batchId, points, idx, step, sampleSec, host}
+  var detailSig = ""; // agent_id + status + batch_id; rebuild detail only when it changes
+  var detailState = null; // {agentId, batchId, points, idx, step, sampleSec, host, offline, procsPrev, procsCurr, sparks}
   var currentDetailId = null;
   var showDeleted = false;
   var range = "1h"; // shared history range for the whole detail page (1h/24h/7d)
@@ -97,12 +123,24 @@
       if (el) el.style.display = v === view ? "" : "none";
     });
     $("#topbar").style.display = view === "login" ? "none" : "";
-    stopPoll();
-    if (view === "overview") { loadOverview(); pollTimer = setInterval(loadOverview, POLL_MS); }
-    if (view === "detail" && currentDetailId) { loadDetail(); pollTimer = setInterval(loadDetail, POLL_MS); }
+    currentView = view;
+    stopPoll(); stopDisplay();
+    if (view === "overview") { loadOverview(); restartPoll(loadOverview); startDisplay(); }
+    if (view === "detail" && currentDetailId) { loadDetail(); restartPoll(loadDetail); startDisplay(); }
     if (view === "settings") renderSettings();
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  function restartPoll(fn) { stopPoll(); pollTimer = setInterval(fn, pollMs); }
+  function stopDisplay() { if (displayTimer) { clearInterval(displayTimer); displayTimer = null; } }
+  function startDisplay() { stopDisplay(); displayTimer = setInterval(displayTick, DISPLAY_MS); }
+  // The centre may change the sample interval from the settings page;
+  // the fetch interval follows it. An illegal or missing value keeps
+  // the 10 s default.
+  function applyPollInterval(sample, fn) {
+    sampleSec = (sample >= 2 && sample <= 60) ? sample : 10;
+    var ms = sampleSec * 1000;
+    if (ms !== pollMs) { pollMs = ms; if (fn) restartPoll(fn); }
+  }
   function go(hash) { location.hash = hash; }
   function route() {
     var h = (location.hash || "#/overview").replace(/^#\/?/, "");
@@ -216,18 +254,27 @@
   /* ---------- overview ---------- */
   function loadOverview() {
     api("/api/hosts" + (showDeleted ? "?deleted=1" : "")).then(function (data) {
+      applyPollInterval(data.sample_interval_sec, loadOverview);
       renderOverview(data.hosts || [], showDeleted);
+      syncPlayback(data.hosts || []);
     }).catch(function (e) {
       if (e.status === 401) { logout(); return; }
       var c = $("#hosts-grid");
       if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
     });
   }
-  function metricBar(label, value, status, extra) {
+  function metricBar(label, value, status, extra, field) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    return '<div class="metric"><div class="metric-label"><span>' + esc(label) + (extra ? " · " + esc(extra) : "") +
-      '</span><span class="metric-value">' + fmtPct(value) + "</span></div>" +
-      '<div class="bar ' + barClass(value, status) + '"><i style="width:' + pct + '%"></i></div></div>';
+    var valAttr = field ? ' data-field="' + field + '"' : "";
+    var barAttr = field ? ' data-bar="' + field + '"' : "";
+    // The disk mount lives in its own span (always present for disk) so
+    // playback can update it in place.
+    var extraHtml = field === "disk"
+      ? ' <span data-field="disk-mount">' + esc(extra || "") + "</span>"
+      : (extra ? " · " + esc(extra) : "");
+    return '<div class="metric"><div class="metric-label"><span>' + esc(label) + extraHtml +
+      '</span><span class="metric-value"' + valAttr + ">" + fmtPct(value) + "</span></div>" +
+      '<div class="bar ' + barClass(value, status) + '"><i' + barAttr + ' style="width:' + pct + '%"></i></div></div>';
   }
   function renderOverview(hosts, deletedView) {
     var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
@@ -240,8 +287,18 @@
     var grid = $("#hosts-grid");
     if (!hosts.length) {
       grid.innerHTML = '<div class="card empty">' + esc(deletedView ? t("deleted_empty") : t("no_hosts")) + "</div>";
+      overviewSig = ""; playback = {};
       return;
     }
+    // Rebuild the cards only when the host set or a status changes.
+    // (Order-insensitive: within one status the backend order moves
+    // with last_report_at, and that must not reshuffle the cards.)
+    // Otherwise the 1 s display tick only updates numbers in place, so the
+    // cards never flicker or jump while the values move.
+    var sig = hosts.map(function (h) { return h.agent_id + ":" + h.status; }).sort().join("|") +
+      (deletedView ? "|del" : "");
+    if (sig === overviewSig && grid.children.length) return;
+    overviewSig = sig;
     grid.innerHTML = hosts.map(function (h) {
       var off = h.status === "Offline";
       var net = (h.net_rx_mbps == null && h.net_tx_mbps == null)
@@ -257,20 +314,23 @@
           esc(h.cleanup_confirmed ? t("cleanup_confirmed") : t("cleanup_pending")) +
           (h.deleted_at ? " · " + fmtTime(h.deleted_at) : "") + "</div>"
         : (off
-          ? '<div class="muted" style="margin-top:4px">⚠ ' + esc(t("last_known")) + " · " + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>"
-          : '<div class="muted" style="margin-top:4px">' + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>") +
+          ? '<div class="muted" style="margin-top:4px">⚠ ' + esc(t("last_known")) + " · " + esc(t("last_seen")) + ": " + '<span data-field="lastseen">' + fmtTime(h.last_report_at) + "</span></div>"
+          : '<div class="muted" style="margin-top:4px">' + esc(t("last_seen")) + ": " + '<span data-field="lastseen">' + fmtTime(h.last_report_at) + "</span></div>") +
           '<div class="row" style="margin-top:10px">' +
           '<button class="btn btn-secondary btn-sm" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
           '<button class="btn btn-danger btn-sm" data-act="delete">' + esc(t("delete_host")) + "</button></div>";
       return '<article class="card host-card' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
         '<div class="row-between"><b>' + esc(h.name) + "</b>" + badge + "</div>" +
         '<div class="muted">' + esc(h.os || "") + (h.arch ? " · " + esc(h.arch) : "") + scope + "</div>" +
-        metricBar(t("cpu"), h.cpu_pct, h.status) +
-        metricBar(t("memory"), h.mem_pct, h.status) +
-        metricBar(t("disk"), h.disk_pct, h.status, h.disk_mount ? t("disk_worst") + " " + h.disk_mount : "") +
-        '<div class="metric"><div class="metric-label"><span>' + esc(t("network")) + '</span><span class="metric-value">' + esc(net) + "</span></div></div>" +
-        '<div class="metric"><div class="metric-label"><span>' + esc(t("load1")) + '</span><span class="metric-value">' + fmtNum(h.load1) + "</span></div></div>" +
-        '<div class="muted" style="margin-top:8px">' + esc(t("uptime")) + ": " + fmtUptime(h.uptime_sec) +
+        metricBar(t("cpu"), h.cpu_pct, h.status, "", "cpu") +
+        metricBar(t("memory"), h.mem_pct, h.status, "", "mem") +
+        metricBar(t("disk"), h.disk_pct, h.status, h.disk_mount ? t("disk_worst") + " " + h.disk_mount : "", "disk") +
+        '<div class="metric"><div class="metric-label"><span>' + esc(t("network")) + '</span><span class="metric-value" data-field="net">' + esc(net) + "</span></div></div>" +
+        '<div class="metric"><div class="metric-label"><span>' + esc(t("load")) + '</span><span class="metric-value">' +
+        '<span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
+        '<span data-field="load5">' + fmtNum(h.load5) + "</span> / " +
+        '<span data-field="load15">' + fmtNum(h.load15) + "</span></span></div></div>" +
+        '<div class="muted" style="margin-top:8px">' + esc(t("uptime")) + ": " + '<span data-field="uptime">' + fmtUptime(h.uptime_sec) + "</span>" +
         " · " + esc(t("agent_version")) + ": " + esc(h.agent_version || "N/A") + "</div>" +
         foot +
         "</article>";
@@ -288,18 +348,345 @@
     });
   }
 
+  /* ---------- 1 s interpolated playback (overview + detail) ----------
+   * The Agent samples every sample interval (default 10 s) but reports
+   * one batch per report interval (default 120 s), so without playback
+   * the numbers would only move once per batch. The backend returns the
+   * latest batch's real points; the frontend shows one linear step per
+   * second between two adjacent real points, so the numbers jump every
+   * second like a 1 s live feed.
+   * This is DISPLAY interpolation only: the real measurement is still
+   * one sample per sample interval. A real point is always shown exactly
+   * when its time comes (step boundary); when the batch runs out we hold
+   * the last real point -- never extrapolate past the data. A new batch
+   * restarts playback from its first real point, so a late batch snaps
+   * to real values at once: no drift, no accumulated error. Offline
+   * cards/hosts never play: they keep last-known values.
+   * Network is interpolated as the per-sample rate (the backend stores
+   * rates, not cumulative counters); linear on the rate is the honest
+   * choice there. Missing values stay N/A: a null endpoint falls back
+   * to the other endpoint, never to a faked 0.
+   * Fetching (every sample interval) only brings new batches; the 1 s
+   * display timer does all the moving. Polling keeps running in a
+   * background tab; browsers may throttle hidden-tab timers, so we
+   * refresh immediately on visibility return. */
+  function lerpNum(a, b, frac) {
+    if (a == null) return b;
+    if (b == null) return a;
+    return a + (b - a) * frac;
+  }
+  function interpPoint(p0, p1, frac) {
+    return {
+      cpu_pct: lerpNum(p0.cpu_pct, p1.cpu_pct, frac),
+      mem_pct: lerpNum(p0.mem_pct, p1.mem_pct, frac),
+      disk_pct: lerpNum(p0.disk_pct, p1.disk_pct, frac),
+      disk_mount: p0.disk_mount,
+      net_rx_mbps: lerpNum(p0.net_rx_mbps, p1.net_rx_mbps, frac),
+      net_tx_mbps: lerpNum(p0.net_tx_mbps, p1.net_tx_mbps, frac),
+      load1: lerpNum(p0.load1, p1.load1, frac),
+      load5: lerpNum(p0.load5, p1.load5, frac),
+      load15: lerpNum(p0.load15, p1.load15, frac),
+      uptime_sec: lerpNum(p0.uptime_sec, p1.uptime_sec, frac)
+    };
+  }
+  // The point to display right now, without stepping: the next real
+  // point exactly at its boundary, an interpolated point in between,
+  // or the last real point once the batch runs out.
+  function currentPoint(st) {
+    var n = st.points.length;
+    if (st.idx >= n - 1) return st.points[n - 1];
+    var frac = st.step / st.sampleSec;
+    return frac === 0 ? st.points[st.idx]
+      : interpPoint(st.points[st.idx], st.points[st.idx + 1], frac);
+  }
+  // Advance one 1 s step, then return the point to display.
+  function advanceState(st) {
+    var n = st.points.length;
+    if (st.idx < n - 1) {
+      st.step += 1;
+      if (st.step >= st.sampleSec) { st.idx += 1; st.step = 0; }
+    }
+    return currentPoint(st);
+  }
+  // Progress through the whole batch, 0..1: drives the process-table
+  // interpolation (previous batch snapshot -> current batch snapshot).
+  function batchProgress(st) {
+    var n = st.points.length;
+    if (n <= 1 || st.idx >= n - 1) return 1;
+    return (st.idx + st.step / st.sampleSec) / (n - 1);
+  }
+  function displayTick() {
+    if (currentView === "overview") overviewTick();
+    else if (currentView === "detail") detailTick();
+  }
+  function overviewTick() {
+    if (showDeleted) return;
+    Object.keys(playback).forEach(function (id) {
+      var st = playback[id];
+      var card = gridCard(id);
+      if (!card || !st.points.length) return;
+      paintValues(card, advanceState(st), st.host);
+    });
+  }
+  function syncPlayback(hosts) {
+    if (showDeleted) return;
+    hosts.forEach(function (h) {
+      var card = gridCard(h.agent_id);
+      if (!card) return;
+      if (h.status === "Offline") {
+        if (playback[h.agent_id]) { delete playback[h.agent_id]; paintValues(card, h, h); }
+        return;
+      }
+      var pts = h.points || [];
+      var st = playback[h.agent_id];
+      if (pts.length) {
+        if (!st || st.batchId !== h.batch_id) {
+          st = playback[h.agent_id] = { batchId: h.batch_id, points: pts, idx: 0, step: 0, sampleSec: sampleSec, host: h };
+          paintValues(card, pts[0], h); // snap to the first real point
+        } else {
+          st.host = h; // keep status/lastseen fresh; idx/step keep running
+        }
+      } else {
+        // No batch history (host reported before this build): hold latest scalars.
+        if (st) delete playback[h.agent_id];
+        paintValues(card, h, h);
+      }
+    });
+  }
+
+  /* ---------- detail playback ----------
+   * Same 1 s interpolation as the overview, driven by the row's batch
+   * points. Numeric values move every second; the sparklines are drawn
+   * once per batch from real points only, and only the head dot moves;
+   * the process table interpolates between the previous and current
+   * batch snapshots (matched by PID) over the batch. History aggregates
+   * (Avg/Max/p95) are static per batch and never interpolated. Offline
+   * holds the last real point. */
+  function sparkGeom(points, getVal) {
+    var nums = points.map(getVal).filter(function (v) { return v != null; });
+    var lo = nums.length ? Math.min.apply(null, nums) : 0;
+    var hi = nums.length ? Math.max.apply(null, nums) : 1;
+    if (hi - lo < 1e-9) hi = lo + 1;
+    return { n: points.length, lo: lo, hi: hi };
+  }
+  function sparkXY(g, i, frac, value) {
+    var x = 2 + ((i + frac) / Math.max(1, g.n - 1)) * 116;
+    var y = value == null ? null : 2 + (1 - (value - g.lo) / (g.hi - g.lo)) * 32;
+    return { x: x.toFixed(1), y: y == null ? null : y.toFixed(1) };
+  }
+  // SVG sparkline: one polyline segment per contiguous run of real
+  // points (a null breaks the line instead of being bridged), plus a
+  // head dot the display tick moves. viewBox 120x36.
+  function sparkSVG(key, points, getVal) {
+    if (points.length < 2) return "";
+    var g = sparkGeom(points, getVal);
+    var segs = [], run = [];
+    function flush() {
+      if (run.length > 1) segs.push('<polyline points="' + run.join(" ") + '" fill="none" stroke="#2563EB" stroke-width="1.5"/>');
+      else if (run.length === 1) segs.push('<circle cx="' + run[0].split(",")[0] + '" cy="' + run[0].split(",")[1] + '" r="2" fill="#2563EB"/>');
+      run = [];
+    }
+    points.forEach(function (p, i) {
+      var v = getVal(p);
+      if (v == null) { flush(); return; }
+      var xy = sparkXY(g, i, 0, v);
+      run.push(xy.x + "," + xy.y);
+    });
+    flush();
+    if (!segs.length) return "";
+    var head = sparkXY(g, 0, 0, getVal(points[0]));
+    return '<svg class="spark-svg" viewBox="0 0 120 36" preserveAspectRatio="none">' +
+      segs.join("") +
+      '<circle data-head="' + key + '" cx="' + head.x + '" cy="' + (head.y == null ? 18 : head.y) + '" r="3" fill="#2563EB"/></svg>';
+  }
+  function buildSparkGeoms(points) {
+    return {
+      cpu: sparkGeom(points, function (p) { return p.cpu_pct; }),
+      mem: sparkGeom(points, function (p) { return p.mem_pct; }),
+      disk: sparkGeom(points, function (p) { return p.disk_pct; }),
+      net: sparkGeom(points, function (p) { return p.net_rx_mbps; }),
+      load: sparkGeom(points, function (p) { return p.load1; })
+    };
+  }
+  function paintDetail(vals, host, progress, st) {
+    var body = $("#detail-body");
+    if (!body) return;
+    var status = (host && host.status) || "Normal";
+    function setF(field, text) {
+      var el = body.querySelector('[data-field="' + field + '"]');
+      if (el) el.textContent = text;
+    }
+    function setBar(field, value) {
+      var bar = body.querySelector('[data-bar="' + field + '"]');
+      if (bar) {
+        bar.style.width = (value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
+        bar.parentElement.className = "bar " + barClass(value, status);
+      }
+      setF(field, fmtPct(value));
+    }
+    setBar("cpu", vals.cpu_pct);
+    setBar("mem", vals.mem_pct);
+    setBar("disk", vals.disk_pct);
+    var dm = body.querySelector('[data-field="disk-mount"]');
+    if (dm) dm.textContent = vals.disk_mount ? t("disk_worst") + " " + vals.disk_mount : "";
+    setF("d-sum-cpu", fmtPct(vals.cpu_pct));
+    setF("d-sum-mem", fmtPct(vals.mem_pct));
+    setF("d-sum-disk", fmtPct(vals.disk_pct));
+    var net = (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
+      ? "N/A" : "↓ " + fmtNum(vals.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(vals.net_tx_mbps, " Mbps");
+    setF("d-sum-net", net);
+    setF("d-net-val", net);
+    ["load1", "load5", "load15"].forEach(function (k) {
+      setF("d-sum-" + k, fmtNum(vals[k]));
+      setF("d-cpu-" + k, fmtNum(vals[k]));
+    });
+    setF("d-cpu-cur", fmtPct(vals.cpu_pct));
+    setF("d-mem-val", fmtPct(vals.mem_pct));
+    setF("d-disk-val", fmtPct(vals.disk_pct));
+    setF("d-sum-uptime", fmtUptime(vals.uptime_sec));
+    setF("d-uptime-val", fmtUptime(vals.uptime_sec));
+    // Sparkline heads: move along the real-points curve.
+    if (st && st.sparks && st.points.length > 1) {
+      var heads = { cpu: vals.cpu_pct, mem: vals.mem_pct, disk: vals.disk_pct,
+                    net: vals.net_rx_mbps, load: vals.load1 };
+      var frac = st.idx >= st.points.length - 1 ? 0 : st.step / st.sampleSec;
+      Object.keys(heads).forEach(function (key) {
+        var el = body.querySelector('[data-head="' + key + '"]');
+        if (!el) return;
+        var xy = sparkXY(st.sparks[key], st.idx, frac, heads[key]);
+        if (xy.y == null) { el.setAttribute("visibility", "hidden"); return; }
+        el.setAttribute("visibility", "visible");
+        el.setAttribute("cx", xy.x);
+        el.setAttribute("cy", xy.y);
+      });
+    }
+    // Process table: matched PIDs glide from the previous batch snapshot
+    // to the current one; a process only in the current snapshot shows
+    // its real value as-is (no faked ramp).
+    if (st) {
+      var prev = {};
+      (st.procsPrev || []).forEach(function (p) { prev[p.pid] = p; });
+      (st.procsCurr || []).forEach(function (p) {
+        var q = prev[p.pid];
+        var cpu = q ? lerpNum(q.cpu_pct, p.cpu_pct, progress) : p.cpu_pct;
+        var mem = q ? lerpNum(q.mem_mb, p.mem_mb, progress) : p.mem_mb;
+        var cEl = body.querySelector('[data-proc-cpu="' + p.pid + '"]');
+        if (cEl) cEl.textContent = fmtNum(cpu) + "%";
+        var mEl = body.querySelector('[data-proc-mem="' + p.pid + '"]');
+        if (mEl) mEl.textContent = fmtNum(mem) + " MB";
+      });
+    }
+  }
+  function detailTick() {
+    var st = detailState;
+    if (!st || !st.points.length || st.offline) return;
+    paintDetail(advanceState(st), st.host, batchProgress(st), st);
+  }
+  function syncDetail(d, row, prevProcs) {
+    var pts = (row && row.points) || [];
+    if (!row || d.status === "Offline") {
+      // Frozen at the last real point; never interpolate or extrapolate.
+      var last = pts.length ? pts[pts.length - 1] : (d.latest || {});
+      if (detailState) {
+        detailState.offline = true;
+        paintDetail(last, d, 1, detailState);
+      } else if (pts.length) {
+        paintDetail(last, d, 1, { points: pts, idx: pts.length - 1, step: 0,
+          sampleSec: sampleSec, procsPrev: [], procsCurr: row.processes || [],
+          sparks: buildSparkGeoms(pts) });
+      }
+      return;
+    }
+    if (detailState && detailState.agentId === d.agent_id && detailState.batchId === row.batch_id) {
+      detailState.host = d; detailState.offline = false;
+      paintDetail(currentPoint(detailState), d, batchProgress(detailState), detailState);
+      return;
+    }
+    detailState = {
+      agentId: d.agent_id, batchId: row.batch_id, points: pts, idx: 0, step: 0,
+      sampleSec: sampleSec, host: d, offline: false,
+      procsPrev: prevProcs || (detailState ? detailState.procsCurr : []),
+      procsCurr: row.processes || [],
+      sparks: buildSparkGeoms(pts)
+    };
+    if (pts.length) paintDetail(pts[0], d, 0, detailState);
+    else paintDetail(d.latest || {}, d, 1, detailState);
+  }
+  function updateDetail(d, row) {
+    var batchId = row && row.batch_id;
+    var sig = (d.agent_id || "") + ":" + d.status + ":" + (batchId || "");
+    if (sig !== detailSig) {
+      detailSig = sig;
+      // Keep the previous batch's processes across the rebuild: the
+      // process table interpolates from them to the new snapshot.
+      var prevProcs = detailState ? detailState.procsCurr : null;
+      renderDetail(d, row); // full rebuild incl. sparklines + process rows
+      detailState = null;
+      syncDetail(d, row, prevProcs);
+      return;
+    }
+    syncDetail(d, row);
+  }
+  function setMetric(card, field, value, status) {
+    var v = card.querySelector('[data-field="' + field + '"]');
+    if (v) v.textContent = fmtPct(value);
+    var bar = card.querySelector('[data-bar="' + field + '"]');
+    if (bar) {
+      bar.style.width = (value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
+      bar.parentElement.className = "bar " + barClass(value, status);
+    }
+  }
+  function paintValues(card, vals, h) {
+    setMetric(card, "cpu", vals.cpu_pct, h.status);
+    setMetric(card, "mem", vals.mem_pct, h.status);
+    setMetric(card, "disk", vals.disk_pct, h.status);
+    var dm = card.querySelector('[data-field="disk-mount"]');
+    if (dm) dm.textContent = vals.disk_mount ? t("disk_worst") + " " + vals.disk_mount : "";
+    var net = card.querySelector('[data-field="net"]');
+    if (net) {
+      net.textContent = (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
+        ? "N/A"
+        : "↓ " + fmtNum(vals.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(vals.net_tx_mbps, " Mbps");
+    }
+    // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
+    ["load1", "load5", "load15"].forEach(function (k) {
+      var el = card.querySelector('[data-field="' + k + '"]');
+      if (el) el.textContent = fmtNum(vals[k]);
+    });
+    var up = card.querySelector('[data-field="uptime"]');
+    if (up) up.textContent = fmtUptime(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec);
+    var ls = card.querySelector('[data-field="lastseen"]');
+    if (ls) ls.textContent = fmtTime(h.last_report_at);
+  }
+  function gridCard(agentId) {
+    var grid = $("#hosts-grid");
+    return grid ? grid.querySelector('.host-card[data-id="' + agentId + '"]') : null;
+  }
   /* ---------- detail ---------- */
   function loadDetail() {
     var id = currentDetailId;
     Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts")])
       .then(function (res) {
-        renderDetail(res[0], (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0]);
+        applyPollInterval(res[1].sample_interval_sec, loadDetail);
+        updateDetail(res[0], (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0]);
       }).catch(function (e) {
         if (e.status === 401) { logout(); return; }
         if (e.status === 404) { go("#/overview"); return; }
         var c = $("#detail-body");
         if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
       });
+  }
+  // Real Top-process rows from the latest batch snapshot; the numeric
+  // cells carry data-proc-* so the 1 s tick can update them in place.
+  // Empty when the host never reported processes.
+  function procRows(row) {
+    var procs = (row && row.processes) || [];
+    if (!procs.length) return "<tr><td colspan='4' class='muted'>" + esc(t("na_processes")) + "</td></tr>";
+    return procs.map(function (p) {
+      return "<tr><td class='num'>" + p.pid + "</td><td>" + esc(p.name) + "</td>" +
+        "<td class='num' data-proc-cpu=\"" + p.pid + "\">" + fmtNum(p.cpu_pct) + "%</td>" +
+        "<td class='num' data-proc-mem=\"" + p.pid + "\">" + fmtNum(p.mem_mb) + " MB</td></tr>";
+    }).join("");
   }
   function renderDetail(d, row) {
     var L = d.latest || {};
@@ -327,50 +714,72 @@
 
       '<section class="card"><h2>' + esc(t("sec_summary")) + "</h2>" +
       '<div class="grid grid-2">' +
-      "<div><div class='k muted'>" + esc(t("cpu")) + "</div><div class='stat-num'>" + fmtPct(L.cpu_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("memory")) + "</div><div class='stat-num'>" + fmtPct(L.mem_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("disk")) + (L.disk_mount ? " · " + esc(L.disk_mount) : "") + "</div><div class='stat-num'>" + fmtPct(L.disk_pct) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("network")) + "</div><div class='stat-num' style='font-size:15px'>" +
+      "<div><div class='k muted'>" + esc(t("cpu")) + "</div><div class='stat-num' data-field=\"d-sum-cpu\">" + fmtPct(L.cpu_pct) + "</div></div>" +
+      "<div><div class='k muted'>" + esc(t("memory")) + "</div><div class='stat-num' data-field=\"d-sum-mem\">" + fmtPct(L.mem_pct) + "</div></div>" +
+      "<div><div class='k muted'>" + esc(t("disk")) + (L.disk_mount ? " · " + esc(L.disk_mount) : "") + "</div><div class='stat-num' data-field=\"d-sum-disk\">" + fmtPct(L.disk_pct) + "</div></div>" +
+      "<div><div class='k muted'>" + esc(t("network")) + "</div><div class='stat-num' style='font-size:15px' data-field=\"d-sum-net\">" +
         ((row && (row.net_rx_mbps != null || row.net_tx_mbps != null))
           ? "↓ " + fmtNum(row.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(row.net_tx_mbps, " Mbps") : "N/A") + "</div></div>" +
       "<div><div class='k muted'>" + esc(t("load")) + " 1/5/15</div><div class='stat-num' style='font-size:15px'>" +
-        fmtNum(L.load1) + " / " + fmtNum(L.load5) + " / " + fmtNum(L.load15) + "</div></div>" +
-      "<div><div class='k muted'>" + esc(t("uptime")) + "</div><div class='stat-num' style='font-size:15px'>" + fmtUptime(L.uptime_sec) + "</div></div>" +
+        "<span data-field=\"d-sum-load1\">" + fmtNum(L.load1) + "</span> / " +
+        "<span data-field=\"d-sum-load5\">" + fmtNum(L.load5) + "</span> / " +
+        "<span data-field=\"d-sum-load15\">" + fmtNum(L.load15) + "</span></div></div>" +
+      "<div><div class='k muted'>" + esc(t("uptime")) + "</div><div class='stat-num' style='font-size:15px' data-field=\"d-sum-uptime\">" + fmtUptime(L.uptime_sec) + "</div></div>" +
       "</div></section>" +
 
       '<section class="card"><div class="row-between"><h2>' + esc(t("sec_cpu")) + "</h2>" +
       rangeSelector() + "</div>" +
-      metricBar(t("cpu"), L.cpu_pct, d.status) +
+      metricBar(t("cpu"), L.cpu_pct, d.status, "", "cpu") +
       '<div class="kv" style="margin-top:8px">' +
-      "<div><div class='k'>" + esc(t("current")) + "</div><div class='v'>" + fmtPct(d.cpu ? d.cpu.latest : L.cpu_pct) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("avg")) + "</div><div class='v'>" + fmtPct(d.cpu ? d.cpu.avg : null) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("max")) + "</div><div class='v'>" + fmtPct(d.cpu ? d.cpu.max : null) + "</div></div>" +
-      "<div><div class='k'>" + esc(t("p95")) + "</div><div class='v'>" + fmtPct(d.cpu ? d.cpu.p95 : null) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("current")) + "</div><div class='v' data-field=\"d-cpu-cur\">" + fmtPct(d.cpu ? d.cpu.latest : L.cpu_pct) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("avg")) + "</div><div class='v' data-field=\"d-cpu-avg\">" + fmtPct(d.cpu ? d.cpu.avg : null) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("max")) + "</div><div class='v' data-field=\"d-cpu-max\">" + fmtPct(d.cpu ? d.cpu.max : null) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("p95")) + "</div><div class='v' data-field=\"d-cpu-p95\">" + fmtPct(d.cpu ? d.cpu.p95 : null) + "</div></div>" +
       "</div>" +
-      '<p class="na" style="margin-top:8px">' + esc(t("na_history")) + "</p>" +
-      '<div class="muted">' + esc(t("load")) + ": " + fmtNum(L.load1) + " / " + fmtNum(L.load5) + " / " + fmtNum(L.load15) + "</div>" +
+      ((row && row.points && row.points.length >= 2)
+        ? '<div class="spark" data-spark="cpu">' + sparkSVG("cpu", row.points, function (p) { return p.cpu_pct; }) + "</div>"
+        : '<p class="na" style="margin-top:8px">' + esc(t("na_history")) + "</p>") +
+      '<div class="muted">' + esc(t("load")) + ": " +
+        "<span data-field=\"d-cpu-load1\">" + fmtNum(L.load1) + "</span> / " +
+        "<span data-field=\"d-cpu-load5\">" + fmtNum(L.load5) + "</span> / " +
+        "<span data-field=\"d-cpu-load15\">" + fmtNum(L.load15) + "</span></div>" +
+      ((row && row.points && row.points.length >= 2)
+        ? '<div class="spark" data-spark="load">' + sparkSVG("load", row.points, function (p) { return p.load1; }) + "</div>"
+        : "") +
       '<p class="na">' + esc(isWin ? t("na_load_win") : (L.load1 == null ? t("na_load") : "")) + esc(t("na_steal")) + "</p>" +
       "</section>" +
 
       '<section class="card"><h2>' + esc(t("sec_mem")) + "</h2>" +
-      metricBar(t("memory"), L.mem_pct, d.status) +
-      '<div class="muted" style="margin-top:8px">' + esc(t("memory")) + ": " + fmtPct(L.mem_pct) + "</div>" +
+      metricBar(t("memory"), L.mem_pct, d.status, "", "mem") +
+      '<div class="muted" style="margin-top:8px">' + esc(t("memory")) + ": <span data-field=\"d-mem-val\">" + fmtPct(L.mem_pct) + "</span></div>" +
+      ((row && row.points && row.points.length >= 2)
+        ? '<div class="spark" data-spark="mem">' + sparkSVG("mem", row.points, function (p) { return p.mem_pct; }) + "</div>"
+        : "") +
       '<p class="na">' + esc(t("na_swap")) + "</p></section>" +
 
       '<section class="card"><h2>' + esc(t("sec_disk")) + "</h2>" +
-      metricBar(t("disk"), L.disk_pct, d.status, L.disk_mount || "") +
+      metricBar(t("disk"), L.disk_pct, d.status, L.disk_mount || "", "disk") +
+      ((row && row.points && row.points.length >= 2)
+        ? '<div class="spark" data-spark="disk">' + sparkSVG("disk", row.points, function (p) { return p.disk_pct; }) + "</div>"
+        : "") +
       '<p class="na" style="margin-top:8px">' + esc(t("na_disk_list")) + "</p></section>" +
 
       '<section class="card"><h2>' + esc(t("sec_net")) + "</h2>" +
-      '<p class="na">' + esc(t("na_net")) + " " + esc(t("na_ping")) + "</p></section>" +
+      '<div class="stat-num" style="font-size:15px" data-field="d-net-val">' +
+        ((row && (row.net_rx_mbps != null || row.net_tx_mbps != null))
+          ? "↓ " + fmtNum(row.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(row.net_tx_mbps, " Mbps") : "N/A") + "</div>" +
+      ((row && row.points && row.points.length >= 2)
+        ? '<div class="spark" data-spark="net">' + sparkSVG("net", row.points, function (p) { return p.net_rx_mbps; }) + "</div>"
+        : "") +
+      '<p class="na">' + esc(t("na_ping")) + "</p></section>" +
 
       '<section class="card"><h2>' + esc(t("sec_proc")) + "</h2>" +
       '<div class="table-wrap"><table><thead><tr><th class="num">' + esc(t("pid")) + "</th><th>" + esc(t("proc_name")) + "</th><th class='num'>" + esc(t("proc_cpu")) + "</th><th class='num'>" + esc(t("proc_mem")) + "</th></tr></thead>" +
-      "<tbody><tr><td colspan='4' class='muted'>" + esc(t("na_processes")) + "</td></tr></tbody></table></div></section>" +
+      "<tbody>" + procRows(row) + "</tbody></table></div></section>" +
 
       '<section class="card"><h2>' + esc(t("sec_uptime")) + "</h2>" +
       '<div class="kv">' +
-      "<div><div class='k'>" + esc(t("uptime")) + "</div><div class='v'>" + fmtUptime(L.uptime_sec) + "</div></div>" +
+      "<div><div class='k'>" + esc(t("uptime")) + "</div><div class='v' data-field=\"d-uptime-val\">" + fmtUptime(L.uptime_sec) + "</div></div>" +
       "<div><div class='k'>" + esc(t("agent_version")) + "</div><div class='v'>" + esc(d.agent_version || "N/A") + "</div></div>" +
       "<div><div class='k'>" + esc(t("restart_count")) + "</div><div class='v'>" + (d.restart_count == null ? "N/A" : d.restart_count) + "</div></div>" +
       "<div><div class='k'>" + esc(t("spool")) + "</div><div class='v'>" + (d.spool_backlog == null ? "N/A" : d.spool_backlog) + "</div></div>" +
@@ -563,12 +972,27 @@
     $("#set-dedup").value = s.dedup_min;
     $("#set-rate-min").value = s.rate_per_min;
     $("#set-rate-hour").value = s.rate_per_hour;
+    api("/api/settings/intervals").then(function (iv) {
+      $("#set-sample").value = iv.sample_interval_sec;
+      $("#set-report").value = iv.report_interval_sec;
+    }).catch(function () { /* keep the input defaults */ });
     $all("#lang-sel button").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-lang") === window.I18N.lang());
     });
     api("/api/auth/me").then(function (me) {
       $("#me-email").textContent = me.email || "";
       $("#set-account").textContent = (me.email || "") + " · " + t("role") + ": " + (me.role || "");
+      // Intervals are admin-only to write: non-admins still see the
+      // current values, but the inputs are greyed out and unchangeable
+      // (the backend also rejects their PUT with 403).
+      if (me.role !== "admin") {
+        $("#set-sample").disabled = true;
+        $("#set-report").disabled = true;
+        var submit = $("#form-intervals button[type='submit']");
+        if (submit) submit.disabled = true;
+        var note = $("#intervals-note");
+        if (note) note.style.display = "";
+      }
     }).catch(function () { /* keep topbar email */ });
   }
   function bindSettings() {
@@ -588,6 +1012,17 @@
       }));
       toast(t("saved"));
     });
+    $("#form-intervals").addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      api("/api/settings/intervals", { method: "PUT", body: {
+        sample_interval_sec: Number($("#set-sample").value),
+        report_interval_sec: Number($("#set-report").value)
+      } }).then(function (iv) {
+        $("#set-sample").value = iv.sample_interval_sec;
+        $("#set-report").value = iv.report_interval_sec;
+        toast(t("saved"));
+      }).catch(function (e) { toast(e.message); });
+    });
   }
 
   /* ---------- init ---------- */
@@ -605,12 +1040,17 @@
     $("#btn-back").addEventListener("click", function () { go("#/overview"); });
     $("#nav-overview").addEventListener("click", function () { go("#/overview"); });
     $("#nav-settings").addEventListener("click", function () { go("#/settings"); });
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) route(); // hidden-tab timers may be throttled; refresh on return
+    });
     if (token()) {
       api("/api/auth/me").then(function (me) {
         $("#me-email").textContent = me.email || "";
       }).catch(function () { /* route() will show login on 401 from data calls */ });
     }
-    route();
+    // No route() here: applyI18n() above already rendered via
+    // window.Argus.rerender(). Calling route() again would fetch the
+    // overview twice and eat two playback points on startup.
   }
   window.Argus = { rerender: function () { route(); } };
   document.addEventListener("DOMContentLoaded", init);

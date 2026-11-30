@@ -112,6 +112,22 @@
       <p id="set-account" class="muted">—</p>
     </div>
     <div class="card">
+      <h2 data-i18n="settings_intervals">采样与上报间隔</h2>
+      <p class="na" data-i18n="intervals_hint">采样 2–60 秒，上报 30–300 秒，且上报间隔必须是采样间隔的整数倍；改完后 Agent 下次上报时自动应用，重启后仍生效。</p>
+      <p class="na" id="intervals-note" style="display:none" data-i18n="intervals_admin_only">仅管理员可修改。</p>
+      <form id="form-intervals">
+        <div class="field">
+          <label for="set-sample" data-i18n="intervals_sample">采样间隔（秒）</label>
+          <input id="set-sample" type="number" min="2" max="60" step="1" value="10">
+        </div>
+        <div class="field">
+          <label for="set-report" data-i18n="intervals_report">上报间隔（秒）</label>
+          <input id="set-report" type="number" min="30" max="300" step="1" value="120">
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+    <div class="card">
       <h2 data-i18n="settings_alert">告警频率</h2>
       <p class="na" data-i18n="alert_local_note">本地设置，后端接入中——当前只保存在本浏览器，尚未同步到后端，暂未实际生效。</p>
       <form id="form-alerts">

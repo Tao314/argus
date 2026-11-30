@@ -54,7 +54,7 @@ if ($env:ARGUS_AGENT_BINARY) {
 Move-Item $TmpBin $Bin -Force
 $config = @{
     centre_url = $Centre; agent_id = $AgentId; token = $Token
-    sample_interval_sec = 5; report_interval_sec = 60
+    sample_interval_sec = 10; report_interval_sec = 120
     spool_dir = "$DataDir\spool"; state_file = "$DataDir\state.json"
 } | ConvertTo-Json
 Set-Content -Path (Join-Path $InstallDir "config.json") -Value $config -Encoding UTF8

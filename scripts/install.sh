@@ -94,8 +94,8 @@ cat > "$CONFIG_DIR/config.json" <<EOF
   "centre_url": "$CENTRE",
   "agent_id": "$AGENT_ID",
   "token": "$TOKEN",
-  "sample_interval_sec": 5,
-  "report_interval_sec": 60,
+  "sample_interval_sec": 10,
+  "report_interval_sec": 120,
   "spool_dir": "$DATA_DIR/spool",
   "state_file": "$DATA_DIR/state.json"
 }
