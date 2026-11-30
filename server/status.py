@@ -1,0 +1,64 @@
+"""Pure status / summary logic (no DB, no I/O) — unit-tested in tests/.
+
+Offline: no report for max(180s, 3 x report_interval).
+Warning/Critical thresholds are display defaults, not alert rules.
+Disk: overview uses the worst (highest pct) mount, never an average.
+p95: nearest-rank, computed server-side from stored raw points.
+"""
+import math
+from datetime import datetime, timezone
+
+OFFLINE_AFTER_SEC = 180
+WARN_CPU, CRIT_CPU = 80.0, 95.0
+WARN_MEM, CRIT_MEM = 85.0, 95.0
+WARN_DISK, CRIT_DISK = 85.0, 95.0
+STATUS_ORDER = {"Offline": 0, "Critical": 1, "Warning": 2, "Normal": 3}
+
+
+def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
+                   now=None) -> str:
+    now = now or datetime.now(timezone.utc)
+    if last_report_at is None:
+        return "Offline"
+    last = last_report_at
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    gap = (now - last).total_seconds()
+    if gap > max(OFFLINE_AFTER_SEC, 3 * (report_interval_sec or 60)):
+        return "Offline"
+    for value, warn, crit in ((cpu, WARN_CPU, CRIT_CPU),
+                              (mem, WARN_MEM, CRIT_MEM),
+                              (disk, WARN_DISK, CRIT_DISK)):
+        if value is not None and value >= crit:
+            return "Critical"
+    for value, warn, _crit in ((cpu, WARN_CPU, CRIT_CPU),
+                               (mem, WARN_MEM, CRIT_MEM),
+                               (disk, WARN_DISK, CRIT_DISK)):
+        if value is not None and value >= warn:
+            return "Warning"
+    return "Normal"
+
+
+def worst_disk(disks):
+    """Return (mount, pct, used_gb, total_gb) of the most dangerous mount."""
+    usable = [d for d in disks if d.get("pct") is not None]
+    if not usable:
+        return None
+    worst = max(usable, key=lambda d: d["pct"])
+    return worst.get("mount"), worst["pct"], worst.get("used_gb"), worst.get("total_gb")
+
+
+def summarize(values):
+    """(avg, max, latest) over non-None values; None if empty."""
+    vals = [v for v in values if v is not None]
+    if not vals:
+        return None, None, None
+    return sum(vals) / len(vals), max(vals), vals[-1]
+
+
+def p95(values):
+    vals = sorted(v for v in values if v is not None)
+    if not vals:
+        return None
+    rank = math.ceil(0.95 * len(vals))
+    return vals[min(rank, len(vals)) - 1]

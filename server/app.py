@@ -1,0 +1,369 @@
+"""Argus centre: FastAPI + SQLite. All queries filter tenant_id (default)."""
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from fastapi import Depends, FastAPI, Header, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from .db import Base, engine, get_session
+from .email_codes import (
+    CODE_DAILY_LIMIT, CODE_TOO_SOON,
+    issue_code, norm_email, verify_code,
+)
+from .models import (
+    DEFAULT_TENANT, DiskPoint, Host, MetricBatch, MetricPoint, ProcessPoint,
+    User, UserSession,
+)
+from .schemas import (
+    AdminCreateUserRequest, HostCreate, HostRegistered, LoginRequest,
+    RegisterRequest, SendCodeRequest, TokenOut, UserOut, ReportBatch,
+)
+from .security import (
+    hash_password, install_command, new_agent_id, new_token, token_hash,
+    token_matches, verify_password,
+)
+from .status import STATUS_ORDER, compute_status, p95, summarize
+from .version import APP_VERSION
+
+SESSION_TTL = timedelta(days=30)
+_GENERIC_LOGIN_FAIL = "邮箱或密码不正确"
+
+
+def _user_out(user: User) -> UserOut:
+    return UserOut(id=user.id, email=user.email, role=user.role,
+                   created_at=user.created_at)
+
+
+def _create_session(db: Session, tenant: str, user: User) -> str:
+    token = new_token()
+    db.add(UserSession(tenant_id=tenant, user_id=user.id,
+                       token_hash=token_hash(token),
+                       expires_at=datetime.now(timezone.utc) + SESSION_TTL))
+    db.commit()
+    return token
+
+
+def _registration_open(db: Session, tenant: str) -> bool:
+    return db.query(User).filter_by(tenant_id=tenant).count() == 0
+
+
+def _current_user(authorization: str | None = Header(default=None),
+                  db: Session = Depends(get_session),
+                  x_tenant_id: str | None = Header(default=None)) -> User:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="未登录")
+    tenant = _tenant(x_tenant_id)
+    token = authorization[len("Bearer "):].strip()
+    session = db.query(UserSession).filter_by(
+        tenant_id=tenant, token_hash=token_hash(token)).one_or_none()
+    if session is None:
+        raise HTTPException(status_code=401, detail="未登录")
+    # SQLite returns naive datetimes for timezone-aware columns.
+    expires = session.expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if expires < datetime.now(timezone.utc):
+        raise HTTPException(status_code=401, detail="未登录")
+    user = db.get(User, session.user_id)
+    if user is None or not user.is_active:
+        raise HTTPException(status_code=401, detail="未登录")
+    return user
+
+
+def _require_admin(user: User = Depends(_current_user)) -> User:
+    if user.role != "admin":
+        raise HTTPException(status_code=403, detail="需要管理员权限")
+    return user
+
+@asynccontextmanager
+async def _lifespan(_app):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="Argus", version=APP_VERSION, lifespan=_lifespan)
+
+
+def _tenant(x_tenant_id: str | None) -> str:
+    return x_tenant_id or DEFAULT_TENANT
+
+
+def _get_host(db: Session, tenant: str, agent_id: str) -> Host:
+    host = db.execute(
+        select(Host).where(Host.tenant_id == tenant, Host.agent_id == agent_id)
+    ).scalar_one_or_none()
+    if host is None:
+        raise HTTPException(status_code=404, detail="host not found")
+    return host
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+@app.get("/api/version")
+def version():
+    return {"version": APP_VERSION}
+
+
+@app.post("/api/auth/send-code")
+def send_code(body: SendCodeRequest, db: Session = Depends(get_session),
+              x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    if body.purpose != "register":
+        raise HTTPException(status_code=400, detail="不支持的用途")
+    email = norm_email(body.email)
+    if email is None:
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    if not _registration_open(db, tenant):
+        raise HTTPException(status_code=403, detail="注册已关闭")
+    try:
+        err = issue_code(db, tenant, email, body.purpose)
+    except Exception:
+        raise HTTPException(status_code=502, detail="邮件发送失败，请稍后重试")
+    if err == CODE_TOO_SOON:
+        raise HTTPException(status_code=429, detail="发送太频繁，请稍后再试")
+    if err == CODE_DAILY_LIMIT:
+        raise HTTPException(status_code=429, detail="今日验证码发送次数已达上限，请明天再试")
+    return {"sent": True}
+
+
+@app.post("/api/auth/register", response_model=TokenOut, status_code=201)
+def register(body: RegisterRequest, db: Session = Depends(get_session),
+             x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    if not _registration_open(db, tenant):
+        raise HTTPException(status_code=403, detail="注册已关闭")
+    email = norm_email(body.email)
+    if email is None:
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    err = verify_code(db, tenant, email, "register", body.code)
+    if err is not None:
+        detail = {
+            "code not found or expired": "验证码不存在或已失效，请重新获取",
+            "code expired": "验证码已过期，请重新获取",
+            "too many attempts": "验证码错误次数过多，请重新获取",
+            "wrong code": "验证码不正确",
+        }.get(err, "验证码不正确")
+        raise HTTPException(status_code=400, detail=detail)
+    # First user of the tenant is admin by definition.
+    user = User(tenant_id=tenant, email=email,
+                password_hash=hash_password(body.password), role="admin")
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return TokenOut(token=_create_session(db, tenant, user),
+                    user=_user_out(user))
+
+
+@app.post("/api/auth/login", response_model=TokenOut)
+def login(body: LoginRequest, db: Session = Depends(get_session),
+          x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    email = norm_email(body.email)
+    user = db.query(User).filter_by(tenant_id=tenant, email=email).one_or_none() \
+        if email else None
+    if user is None or not user.is_active \
+            or not verify_password(body.password, user.password_hash):
+        # Same message whether the email exists or not.
+        raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_FAIL)
+    return TokenOut(token=_create_session(db, tenant, user),
+                    user=_user_out(user))
+
+
+@app.get("/api/auth/me", response_model=UserOut)
+def me(user: User = Depends(_current_user)):
+    return _user_out(user)
+
+
+@app.post("/api/admin/users", response_model=UserOut, status_code=201)
+def admin_create_user(body: AdminCreateUserRequest,
+                      db: Session = Depends(get_session),
+                      admin: User = Depends(_require_admin),
+                      x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    email = norm_email(body.email)
+    if email is None:
+        raise HTTPException(status_code=400, detail="邮箱格式不正确")
+    if body.role not in ("user", "admin"):
+        raise HTTPException(status_code=400, detail="角色不正确")
+    if db.query(User).filter_by(tenant_id=tenant, email=email).one_or_none():
+        raise HTTPException(status_code=409, detail="邮箱已存在")
+    user = User(tenant_id=tenant, email=email,
+                password_hash=hash_password(body.password), role=body.role)
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return _user_out(user)
+
+
+@app.post("/api/hosts", response_model=HostRegistered, status_code=201)
+def register_host(body: HostCreate, db: Session = Depends(get_session),
+                  x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    agent_id, token = new_agent_id(), new_token()
+    host = Host(tenant_id=tenant, agent_id=agent_id, name=body.name,
+                os=body.os, arch=body.arch, cpu_cores=body.cpu_cores,
+                mem_total_gb=body.mem_total_gb,
+                metric_scope=body.metric_scope if body.metric_scope in ("host", "container") else "host",
+                bootstrap_token_hash=token_hash(token))
+    db.add(host)
+    db.commit()
+    return HostRegistered(agent_id=agent_id, name=body.name,
+                          bootstrap_token=token,
+                          install_command=install_command(agent_id, token))
+
+
+def _authenticate(host: Host, token: str) -> str | None:
+    """Bootstrap token: one-time, consumed on first report, returns a new
+    persistent agent token. Agent token: used for later reports."""
+    if not host.bootstrap_used and token_matches(token, host.bootstrap_token_hash):
+        new = new_token()
+        host.bootstrap_used = True
+        host.agent_token_hash = token_hash(new)
+        return new
+    if token_matches(token, host.agent_token_hash):
+        return None
+    raise HTTPException(status_code=401, detail="bad token")
+
+
+@app.post("/api/hosts/{agent_id}/report")
+def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
+           x_agent_token: str = Header(default=""),
+           x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    issued = _authenticate(host, x_agent_token)
+    existing = db.execute(
+        select(MetricBatch).where(MetricBatch.tenant_id == tenant,
+                                  MetricBatch.host_id == host.id,
+                                  MetricBatch.batch_id == body.batch_id)
+    ).scalar_one_or_none()
+    if existing is not None:
+        db.commit()  # persist bootstrap consumption, not the duplicate points
+        return {"accepted": True, "duplicate": True, "points_stored": 0,
+                "agent_token": issued, "desired_version": APP_VERSION}
+    now = datetime.now(timezone.utc)
+    db.add(MetricBatch(tenant_id=tenant, host_id=host.id,
+                       batch_id=body.batch_id, point_count=len(body.points)))
+    stored = 0
+    for point in body.points:
+        worst = None
+        if point.disks:
+            worst = max(point.disks, key=lambda d: d.pct)
+        db.add(MetricPoint(
+            tenant_id=tenant, host_id=host.id, batch_id=body.batch_id,
+            ts=point.ts, cpu_pct=point.cpu_pct, mem_pct=point.mem_pct,
+            mem_used_gb=point.mem_used_gb, swap_pct=point.swap_pct,
+            load1=point.load1, load5=point.load5, load15=point.load15,
+            steal_pct=point.steal_pct, iowait_pct=point.iowait_pct,
+            net_rx_mbps=point.net_rx_mbps, net_tx_mbps=point.net_tx_mbps,
+            disk_read_mbps=point.disk_read_mbps, disk_write_mbps=point.disk_write_mbps,
+            ping_ms=point.ping_ms, ping_loss_pct=point.ping_loss_pct,
+            uptime_sec=point.uptime_sec,
+            disk_mount=worst.mount if worst else None,
+            disk_pct=worst.pct if worst else None,
+            disk_used_gb=worst.used_gb if worst else None,
+            disk_total_gb=worst.total_gb if worst else None))
+        for disk in point.disks:
+            db.add(DiskPoint(tenant_id=tenant, host_id=host.id,
+                             batch_id=body.batch_id, ts=point.ts,
+                             mount=disk.mount, pct=disk.pct,
+                             used_gb=disk.used_gb, total_gb=disk.total_gb))
+        stored += 1
+    for proc in body.processes:
+        ts = body.points[-1].ts if body.points else now
+        db.add(ProcessPoint(tenant_id=tenant, host_id=host.id,
+                            batch_id=body.batch_id, ts=ts, pid=proc.pid,
+                            name=proc.name, cpu_pct=proc.cpu_pct, mem_mb=proc.mem_mb))
+    host.last_report_at = now
+    host.agent_version = body.agent_version or host.agent_version
+    host.restart_count = body.restart_count
+    host.spool_backlog = body.spool_backlog
+    db.commit()
+    return {"accepted": True, "duplicate": False, "points_stored": stored,
+            "agent_token": issued, "desired_version": APP_VERSION}
+
+
+def _latest_point(db: Session, tenant: str, host_id: int):
+    return db.execute(
+        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
+                                  MetricPoint.host_id == host_id)
+        .order_by(MetricPoint.ts.desc()).limit(1)
+    ).scalar_one_or_none()
+
+
+@app.get("/api/hosts")
+def list_hosts(db: Session = Depends(get_session),
+               x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    now = datetime.now(timezone.utc)
+    hosts = db.execute(
+        select(Host).where(Host.tenant_id == tenant)
+        .order_by(Host.created_at)).scalars().all()
+    rows = []
+    for host in hosts:
+        latest = _latest_point(db, tenant, host.id)
+        cpu = latest.cpu_pct if latest else None
+        mem = latest.mem_pct if latest else None
+        disk = latest.disk_pct if latest else None
+        status = compute_status(host.last_report_at, host.report_interval_sec,
+                                cpu, mem, disk, now=now)
+        rows.append({
+            "agent_id": host.agent_id, "name": host.name, "os": host.os,
+            "arch": host.arch, "status": status,
+            "metric_scope": host.metric_scope,  # 'container' = local only, never host
+            "cpu_pct": cpu, "mem_pct": mem,
+            "disk_pct": disk, "disk_mount": latest.disk_mount if latest else None,
+            "net_rx_mbps": latest.net_rx_mbps if latest else None,
+            "net_tx_mbps": latest.net_tx_mbps if latest else None,
+            "load1": latest.load1 if latest else None,
+            "uptime_sec": latest.uptime_sec if latest else None,
+            "agent_version": host.agent_version,
+            "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+        })
+    rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
+                             r["last_report_at"] or ""))
+    return {"hosts": rows, "total": len(rows)}
+
+
+@app.get("/api/hosts/{agent_id}")
+def host_detail(agent_id: str, db: Session = Depends(get_session),
+                x_tenant_id: str | None = Header(default=None)):
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    now = datetime.now(timezone.utc)
+    points = db.execute(
+        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
+                                  MetricPoint.host_id == host.id)
+        .order_by(MetricPoint.ts.desc()).limit(720)).scalars().all()
+    points = list(reversed(points))
+    cpu_values = [p.cpu_pct for p in points]
+    avg, maximum, latest = summarize(cpu_values)
+    latest_point = points[-1] if points else None
+    status = compute_status(
+        host.last_report_at, host.report_interval_sec,
+        latest_point.cpu_pct if latest_point else None,
+        latest_point.mem_pct if latest_point else None,
+        latest_point.disk_pct if latest_point else None, now=now)
+    return {
+        "agent_id": host.agent_id, "name": host.name, "os": host.os,
+        "arch": host.arch, "status": status,
+        "metric_scope": host.metric_scope,
+        "agent_version": host.agent_version,
+        "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
+        "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+        "cpu": {"avg": avg, "max": maximum, "latest": latest,
+                "p95": p95(cpu_values)},
+        "latest": {
+            "cpu_pct": latest_point.cpu_pct if latest_point else None,
+            "mem_pct": latest_point.mem_pct if latest_point else None,
+            "disk_pct": latest_point.disk_pct if latest_point else None,
+            "disk_mount": latest_point.disk_mount if latest_point else None,
+            "load1": latest_point.load1 if latest_point else None,
+            "load5": latest_point.load5 if latest_point else None,
+            "load15": latest_point.load15 if latest_point else None,
+            "uptime_sec": latest_point.uptime_sec if latest_point else None,
+        },
+    }
