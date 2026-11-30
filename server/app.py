@@ -27,10 +27,29 @@ from .security import (
     token_matches, verify_password,
 )
 from .status import STATUS_ORDER, compute_status, p95, summarize
-from .version import APP_VERSION
+from .version import APP_VERSION, get_desired_agent_version, rollout_percent
 
 SESSION_TTL = timedelta(days=30)
 _GENERIC_LOGIN_FAIL = "邮箱或密码不正确"
+
+
+def _desired_version_for(agent_id: str, agent_version: str) -> str:
+    """Desired Agent version for one host, with stable-hash grayscale.
+
+    Rollout percent comes from ARGUS_ROLLOUT_PERCENT (default 100). The
+    hash is SHA-256(agent_id) so the same host always gets the same
+    answer; hosts outside this round are told to stay on their current
+    version (their own reported version, or the desired one when they
+    reported nothing usable)."""
+    desired = get_desired_agent_version()
+    pct = rollout_percent()
+    if pct >= 100:
+        return desired
+    if pct <= 0:
+        return agent_version or desired
+    import hashlib
+    bucket = int(hashlib.sha256(agent_id.encode()).hexdigest()[:8], 16) % 100
+    return desired if bucket < pct else (agent_version or desired)
 
 
 def _user_out(user: User) -> UserOut:
@@ -96,6 +115,7 @@ def _ensure_host_lifecycle_columns():
             ("deleted", "ALTER TABLE hosts ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT 0"),
             ("deleted_at", "ALTER TABLE hosts ADD COLUMN deleted_at DATETIME"),
             ("cleanup_confirmed", "ALTER TABLE hosts ADD COLUMN cleanup_confirmed BOOLEAN NOT NULL DEFAULT 0"),
+            ("upgrade_status", "ALTER TABLE hosts ADD COLUMN upgrade_status VARCHAR(64) NOT NULL DEFAULT ''"),
         ):
             if col not in existing:
                 conn.execute(text(ddl))
@@ -261,7 +281,7 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
         # Deleted host: no points stored, tell the Agent to self-delete.
         db.commit()  # persist any bootstrap consumption above
         return {"accepted": False, "duplicate": False, "points_stored": 0,
-                "agent_token": issued, "desired_version": APP_VERSION,
+                "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
                 "action": "delete"}
     existing = db.execute(
         select(MetricBatch).where(MetricBatch.tenant_id == tenant,
@@ -271,7 +291,7 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     if existing is not None:
         db.commit()  # persist bootstrap consumption, not the duplicate points
         return {"accepted": True, "duplicate": True, "points_stored": 0,
-                "agent_token": issued, "desired_version": APP_VERSION,
+                "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
                 "action": "none"}
     now = datetime.now(timezone.utc)
     db.add(MetricBatch(tenant_id=tenant, host_id=host.id,
@@ -308,11 +328,15 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
                             name=proc.name, cpu_pct=proc.cpu_pct, mem_mb=proc.mem_mb))
     host.last_report_at = now
     host.agent_version = body.agent_version or host.agent_version
+    if body.upgrade_status.startswith("upgrade_failed:"):
+        # The Agent rolled back after a bad upgrade; keep the event so
+        # the operator can see it in the host list/detail.
+        host.upgrade_status = body.upgrade_status
     host.restart_count = body.restart_count
     host.spool_backlog = body.spool_backlog
     db.commit()
     return {"accepted": True, "duplicate": False, "points_stored": stored,
-            "agent_token": issued, "desired_version": APP_VERSION,
+            "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
             "action": "none"}
 
 
@@ -416,6 +440,7 @@ def list_hosts(db: Session = Depends(get_session),
             "load1": latest.load1 if latest else None,
             "uptime_sec": latest.uptime_sec if latest else None,
             "agent_version": host.agent_version,
+            "upgrade_status": host.upgrade_status,
             "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
             "deleted": host.deleted,
             "deleted_at": host.deleted_at.isoformat() if host.deleted_at else None,
@@ -454,6 +479,7 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
         "arch": host.arch, "status": status,
         "metric_scope": host.metric_scope,
         "agent_version": host.agent_version,
+        "upgrade_status": host.upgrade_status,
         "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
         "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
         "cpu": {"avg": avg, "max": maximum, "latest": latest,

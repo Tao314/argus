@@ -66,6 +66,10 @@ if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
 }
 New-Service -Name $ServiceName -BinaryPathName "`"$Bin`" -config `"$InstallDir\config.json`"" `
     -DisplayName "Argus Agent" -StartupType Automatic | Out-Null
+# Windows equivalent of systemd Restart=always: restart the service on
+# any exit (including the exit code 0 an auto-upgrade uses on purpose),
+# after 5 s, resetting the failure counter daily.
+sc.exe failure $ServiceName reset= 86400 actions= restart/5000 | Out-Null
 Start-Service -Name $ServiceName
 
 Write-Host "验证一次上报成功（最多等 120 秒）..."

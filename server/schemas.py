@@ -58,6 +58,9 @@ class ReportBatch(BaseModel):
     batch_id: str = Field(min_length=1, max_length=64)
     agent_version: str = ""
     restart_count: int = 0
+    # Upgrade event the Agent reports once after a rollback, e.g.
+    # "upgrade_failed:0.2.0". Empty on a normal report.
+    upgrade_status: str = ""
     spool_backlog: int = 0
     points: list[MetricSample] = Field(default_factory=list, max_length=120)
     processes: list[ProcessSample] = Field(default_factory=list, max_length=10)

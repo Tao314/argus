@@ -31,6 +31,9 @@ class Host(Base):
     bootstrap_used: Mapped[bool] = mapped_column(Boolean, default=False)
     agent_token_hash: Mapped[str] = mapped_column(String(64), default="")
     agent_version: Mapped[str] = mapped_column(String(32), default="")
+    # Last upgrade event the Agent reported, e.g. "upgrade_failed:0.2.0"
+    # (empty = none). Set by report(), surfaced in list/detail responses.
+    upgrade_status: Mapped[str] = mapped_column(String(64), default="")
     restart_count: Mapped[int] = mapped_column(Integer, default=0)
     spool_backlog: Mapped[int] = mapped_column(Integer, default=0)
     report_interval_sec: Mapped[int] = mapped_column(Integer, default=60)

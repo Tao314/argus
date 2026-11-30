@@ -41,6 +41,14 @@ type State struct {
 	LastReportOK  bool      `json:"last_report_ok"`
 	LastReportErr string    `json:"last_report_err,omitempty"`
 	FailedModules []string  `json:"failed_modules,omitempty"`
+	// Auto-upgrade bookkeeping (Phase 6).
+	ConsecutiveFailures   int       `json:"consecutive_report_failures"`
+	UpgradeAt             time.Time `json:"upgrade_at,omitempty"`
+	UpgradeFromVersion    string    `json:"upgrade_from_version,omitempty"`
+	FailedUpgradeVersions []string  `json:"failed_upgrade_versions,omitempty"`
+	// Version a rollback just reverted from; reported once as
+	// upgrade_failed:<version> on the next successful report.
+	UpgradeRolledBack string `json:"upgrade_rolled_back,omitempty"`
 }
 
 func defaultConfig() Config {
@@ -125,6 +133,9 @@ type reportBatch struct {
 	Points        []metricSample  `json:"points"`
 	Processes     []processSample `json:"processes"`
 	FailedModules []string        `json:"failed_modules,omitempty"`
+	// Upgrade event reported once after a rollback, e.g.
+	// "upgrade_failed:0.2.0". Empty on a normal report.
+	UpgradeStatus string `json:"upgrade_status,omitempty"`
 }
 
 type reportResponse struct {
@@ -240,6 +251,9 @@ func main() {
 	}
 
 	state := loadState(cfg.StateFile)
+	// A bad upgrade is rolled back here, before any sampling: the old
+	// binary is restored and the process exits to restart it.
+	maybeRollback(&state, cfg.StateFile)
 	state.RestartCount++
 	saveState(cfg.StateFile, state)
 
@@ -275,11 +289,16 @@ func main() {
 			Processes:     lastProcesses,
 			FailedModules: failed,
 		}
+		if state.UpgradeRolledBack != "" {
+			// Report the rollback once, on the next successful report.
+			batch.UpgradeStatus = "upgrade_failed:" + state.UpgradeRolledBack
+		}
 		// Retry spooled batches first (oldest first, idempotent by batch_id).
 		for _, old := range spool.list() {
 			resp, err := sendBatch(cfg, old)
 			if err != nil {
 				log.Printf("spool retry failed: %v", err)
+				state.ConsecutiveFailures++
 				break
 			}
 			handleDeleteAction(cfg, *configPath, resp)
@@ -291,6 +310,15 @@ func main() {
 			_ = spool.save(batch)
 			state.LastReportOK = false
 			state.LastReportErr = err.Error()
+			state.ConsecutiveFailures++
+			if state.ConsecutiveFailures >= 3 && !state.UpgradeAt.IsZero() &&
+				state.UpgradeFromVersion != "" && state.UpgradeFromVersion != version {
+				// New version cannot report: exit so the service manager
+				// restarts us and the startup rollback check can fire.
+				saveState(cfg.StateFile, state)
+				log.Printf("new version %s failed %d reports in a row; exiting for rollback check", version, state.ConsecutiveFailures)
+				os.Exit(0)
+			}
 		} else {
 			handleDeleteAction(cfg, *configPath, resp)
 			if resp.AgentToken != "" {
@@ -302,7 +330,14 @@ func main() {
 			state.LastReportAt = time.Now().UTC()
 			state.LastReportOK = true
 			state.LastReportErr = ""
+			state.ConsecutiveFailures = 0
+			if state.UpgradeRolledBack != "" {
+				// The rollback event was just delivered; do not repeat it.
+				state.UpgradeRolledBack = ""
+			}
 			log.Printf("reported batch %s: %d points stored", batch.BatchID, resp.PointsStored)
+			// Upgrade only after a successful report, never at startup.
+			tryUpgrade(resp.DesiredVersion, &state, cfg.StateFile)
 		}
 		state.FailedModules = failed
 		saveState(cfg.StateFile, state)

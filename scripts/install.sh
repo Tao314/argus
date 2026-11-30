@@ -102,7 +102,9 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=$BIN -config $CONFIG_DIR/config.json
-Restart=on-failure
+# Restart=always (not on-failure): an auto-upgrade exits with code 0 on
+# purpose, and systemd must still bring the new version up.
+Restart=always
 RestartSec=5
 User=root
 
