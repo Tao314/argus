@@ -40,6 +40,22 @@
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
   }
+  /* The centre address inside an install command must be the address this
+     page was actually opened from. The backend tries to detect it from the
+     request, but a reverse proxy that does not forward the Host header
+     makes it see 127.0.0.1 -- so the browser fixes the command itself:
+     replace the base URL (curl address and --centre, same value twice)
+     with window.location.origin. When the page is opened locally the
+     origin is 127.0.0.1, so nothing changes. */
+  function fixInstallCommand(cmd) {
+    try {
+      var origin = window.location.origin;
+      if (!origin || origin.indexOf("http") !== 0) return cmd;
+      var m = String(cmd).match(/curl -fsSL (\S+?)\/install\.sh/);
+      if (!m || m[1] === origin) return cmd;
+      return String(cmd).split(m[1]).join(origin);
+    } catch (e) { return cmd; }
+  }
   function toast(msg) {
     var old = $(".toast"); if (old) old.remove();
     var el = document.createElement("div");
@@ -388,11 +404,12 @@
   function openReissueModal(agentId) {
     api("/api/hosts/" + encodeURIComponent(agentId) + "/reissue-install", { method: "POST", body: {} })
       .then(function (data) {
+        var cmd = fixInstallCommand(data.install_command);
         var back = document.createElement("div");
         back.className = "modal-backdrop";
         back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("reissue_install")) + "</h2>" +
           '<p class="muted">' + esc(t("reissued_ok")) + "</p>" +
-          '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono">' + esc(data.install_command) + "</div></div>" +
+          '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono">' + esc(cmd) + "</div></div>" +
           '<div class="modal-actions"><button class="btn btn-secondary" id="ri-copy">' + esc(t("copy_cmd")) + '</button>' +
           '<button class="btn btn-primary" id="ri-close">' + esc(t("add_finish")) + "</button></div></div>";
         document.body.appendChild(back);
@@ -400,7 +417,7 @@
         $("#ri-close", back).addEventListener("click", close);
         back.addEventListener("click", function (e) { if (e.target === back) close(); });
         $("#ri-copy", back).addEventListener("click", function () {
-          copyText(data.install_command).then(function () { toast(t("copied")); })
+          copyText(cmd).then(function () { toast(t("copied")); })
             .catch(function () { toast(t("copy_failed")); });
         });
       }).catch(function (e) { toast(e.message); });
@@ -484,11 +501,12 @@
     } else {
       prev.style.display = ""; next.textContent = t("add_finish");
       var r2 = addState.result;
+      var cmd2 = fixInstallCommand(r2.install_command);
       body.innerHTML =
-        '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono" id="add-cmd">' + esc(r2.install_command) + "</div></div>" +
+        '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono" id="add-cmd">' + esc(cmd2) + "</div></div>" +
         '<button class="btn btn-secondary" id="add-copy">' + esc(t("copy_cmd")) + "</button>";
       $("#add-copy", back).addEventListener("click", function () {
-        copyText(r2.install_command).then(function () { toast(t("copied")); })
+        copyText(cmd2).then(function () { toast(t("copied")); })
           .catch(function () { toast(t("copy_failed")); });
       });
     }

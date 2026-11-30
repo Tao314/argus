@@ -1,10 +1,44 @@
 """Per-host tokens. Plaintext is returned once at registration / first report;
 only SHA-256 hashes are stored. A leak affects one host only."""
 import hashlib
+import ipaddress
 import os
 import secrets
+from urllib.parse import urlparse
 
 _PBKDF2_ITERATIONS = 210_000
+
+
+def _host_is_local(host: str) -> bool:
+    """True when a Host value is loopback, localhost, or a private address.
+
+    This is the case when the reverse proxy in front of the centre does not
+    forward the real Host header: the centre then sees its own upstream
+    address (127.0.0.1) instead of the public domain, and an install
+    command built from it would be useless on any other machine."""
+    host = (host or "").strip().split(":")[0].strip("[]").lower()
+    if not host or host in ("localhost",):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private or ip.is_link_local
+    except ValueError:
+        return False
+
+
+def _origin_from_header(value: str) -> str:
+    """Scheme + host taken from an Origin/Referer header value, or "".
+
+    Only the origin is kept (no path, query, or fragment), so a crafted
+    header cannot smuggle anything else into the install command. The
+    result is only used to build that command, never for redirects."""
+    try:
+        parsed = urlparse((value or "").strip())
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 def public_centre_url(request=None) -> str:
@@ -14,16 +48,25 @@ def public_centre_url(request=None) -> str:
     X-Forwarded-Proto, both set by the nginx sample), so the deployer does
     not have to configure it. ARGUS_PUBLIC_URL is only an explicit
     override; without it, and without a request to read from, the local
-    default is http://127.0.0.1:7000. No domain is hard-coded anywhere."""
+    default is http://127.0.0.1:7000. No domain is hard-coded anywhere.
+
+    If the Host header is only a loopback/private address (the reverse
+    proxy did not forward the real Host), fall back to the browser's
+    Origin header, then Referer -- both carry the public domain the page
+    was actually opened from. Still nothing usable: the local default."""
     override = os.environ.get("ARGUS_PUBLIC_URL", "").strip().rstrip("/")
     if override:
         return override
     if request is not None:
         host = request.headers.get("host", "").strip()
-        if host:
+        if host and not _host_is_local(host):
             scheme = request.headers.get("x-forwarded-proto", "").strip()
             scheme = scheme.split(",")[0].strip() or request.url.scheme
             return f"{scheme}://{host}"
+        for header in ("origin", "referer"):
+            origin = _origin_from_header(request.headers.get(header, ""))
+            if origin:
+                return origin
     return "http://127.0.0.1:7000"
 
 
