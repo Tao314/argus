@@ -7,13 +7,24 @@ import secrets
 _PBKDF2_ITERATIONS = 210_000
 
 
-def public_centre_url() -> str:
+def public_centre_url(request=None) -> str:
     """Centre's own public address, for install commands.
 
-    Set by the deployer via ARGUS_PUBLIC_URL; local default is
-    http://127.0.0.1:7000. No domain is hard-coded anywhere: every
-    deployment copies its own address from its own backend."""
-    return os.environ.get("ARGUS_PUBLIC_URL", "").strip().rstrip("/") or "http://127.0.0.1:7000"
+    Auto-detected at runtime from the incoming request (Host header plus
+    X-Forwarded-Proto, both set by the nginx sample), so the deployer does
+    not have to configure it. ARGUS_PUBLIC_URL is only an explicit
+    override; without it, and without a request to read from, the local
+    default is http://127.0.0.1:7000. No domain is hard-coded anywhere."""
+    override = os.environ.get("ARGUS_PUBLIC_URL", "").strip().rstrip("/")
+    if override:
+        return override
+    if request is not None:
+        host = request.headers.get("host", "").strip()
+        if host:
+            scheme = request.headers.get("x-forwarded-proto", "").strip()
+            scheme = scheme.split(",")[0].strip() or request.url.scheme
+            return f"{scheme}://{host}"
+    return "http://127.0.0.1:7000"
 
 
 def new_agent_id() -> str:
@@ -53,9 +64,10 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-def install_command(agent_id: str, token: str) -> str:
-    # Centre address comes from the deployer's ARGUS_PUBLIC_URL, never
-    # hard-coded, so each deployment's command carries its own address.
-    base = public_centre_url()
+def install_command(agent_id: str, token: str, request=None) -> str:
+    # Centre address is auto-detected from the request at runtime
+    # (ARGUS_PUBLIC_URL only overrides it); never hard-coded, so each
+    # deployment's command carries its own address.
+    base = public_centre_url(request)
     return (f"curl -fsSL {base}/install.sh | sudo bash -s -- "
             f"--centre {base} {agent_id} {token}")

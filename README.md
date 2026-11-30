@@ -58,12 +58,11 @@ SMTP_PASS=...
 SMTP_FROM=...
 SMTP_SSL=1
 EMAIL_AUTH=1
-ARGUS_PUBLIC_URL=https://你的域名
 ```
 
-- `EMAIL_AUTH=1` 且配了 SMTP 才真发注册验证码，否则只写日志（log mode）。
-- `ARGUS_PUBLIC_URL` 是部署者自己的中心地址，会自动填进安装命令；
-  不配时本地默认 `http://127.0.0.1:7000`，不写死任何域名。
+中心地址不用配：安装命令里的中心地址运行时自动从访问的域名取，不用手填；只有想强制指定时才加一行 `ARGUS_PUBLIC_URL=https://你的域名`。
+
+`EMAIL_AUTH=1` 且配了 SMTP 才真发注册验证码，否则只写日志（log mode）。
 
 systemd 启动（单元文件见 `scripts/systemd/argus.service`，`WorkingDirectory`
 与 `ExecStart` 里的 `/opt/argus` 按实际部署路径改）：

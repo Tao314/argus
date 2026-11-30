@@ -3,7 +3,7 @@ import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
@@ -203,7 +203,8 @@ def admin_create_user(body: AdminCreateUserRequest,
 
 
 @app.post("/api/hosts", response_model=HostRegistered, status_code=201)
-def register_host(body: HostCreate, db: Session = Depends(get_session),
+def register_host(body: HostCreate, request: Request,
+                  db: Session = Depends(get_session),
                   x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
     agent_id, token = new_agent_id(), new_token()
@@ -216,7 +217,8 @@ def register_host(body: HostCreate, db: Session = Depends(get_session),
     db.commit()
     return HostRegistered(agent_id=agent_id, name=body.name,
                           bootstrap_token=token,
-                          install_command=install_command(agent_id, token))
+                          install_command=install_command(agent_id, token,
+                                                          request))
 
 
 def _authenticate(host: Host, token: str) -> str | None:
@@ -376,7 +378,8 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
 # --- 静态托管：API 路由之后、静态挂载之前注册，勿调顺序 ---
 # /install.sh 与 /install.ps1 必须先于 StaticFiles 挂载，否则会被静态
 # 文件抢走；根路径 / 同理。安装命令仍走 security.install_command，
-# 中心地址读 ARGUS_PUBLIC_URL（本地默认 http://127.0.0.1:7000），不写死。
+# 中心地址运行时自动从请求里取（Host 头 + X-Forwarded-Proto），不写死，
+# ARGUS_PUBLIC_URL 只在需要强制指定时才配。
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _WEB_DIR = _ROOT_DIR / "web"
 _SCRIPTS_DIR = _ROOT_DIR / "scripts"
