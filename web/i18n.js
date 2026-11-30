@@ -126,7 +126,19 @@
       network_error: "网络错误，请稍后重试",
       name_required: "请填写服务器名字",
       host_added: "服务器已生成，请复制安装命令并在目标机器上执行。",
-      mute_note: "静音告警即将上线：需选择静音时长，后端接口接入后再启用。"
+      mute_note: "静音告警即将上线：需选择静音时长，后端接口接入后再启用。",
+      reissue_install: "重新获取安装命令",
+      delete_host: "删除",
+      confirm_delete_title: "删除这台机器？",
+      confirm_delete_body: "删除后，该机器上的 Agent 会在下一次上报时自我删除（停服务、删二进制与配置）。机器的最后已知数据会保留备查。",
+      show_deleted: "显示已删除",
+      hide_deleted: "隐藏已删除",
+      deleted_badge: "已删除",
+      cleanup_confirmed: "Agent 已清理",
+      cleanup_pending: "等待 Agent 自我清理",
+      reissued_ok: "已生成新的安装命令，旧 Token 已失效。",
+      host_deleted_ok: "已删除，Agent 会在下一次上报时自我删除。",
+      deleted_empty: "没有已删除的机器。"
     },
     en: {
       app_name: "Argus",
@@ -253,7 +265,19 @@
       network_error: "Network error, please try again later",
       name_required: "Please enter a server name",
       host_added: "Server generated. Copy the install command and run it on the target host.",
-      mute_note: "Mute alerts is coming soon: a mute duration must be chosen, and it will be enabled once the backend API is connected."
+      mute_note: "Mute alerts is coming soon: a mute duration must be chosen, and it will be enabled once the backend API is connected.",
+      reissue_install: "Reissue install command",
+      delete_host: "Delete",
+      confirm_delete_title: "Delete this host?",
+      confirm_delete_body: "After deletion, the Agent on this host will delete itself on its next report (stop the service, remove the binary and config). The host's last-known data is kept for reference.",
+      show_deleted: "Show deleted",
+      hide_deleted: "Hide deleted",
+      deleted_badge: "Deleted",
+      cleanup_confirmed: "Agent cleaned up",
+      cleanup_pending: "Waiting for Agent self-cleanup",
+      reissued_ok: "A new install command was issued; the old token no longer works.",
+      host_deleted_ok: "Deleted. The Agent will delete itself on its next report.",
+      deleted_empty: "No deleted hosts."
     }
   };
   var LANG_KEY = "argus_lang";

@@ -133,6 +133,40 @@ type reportResponse struct {
 	PointsStored   int    `json:"points_stored"`
 	AgentToken     string `json:"agent_token"`
 	DesiredVersion string `json:"desired_version"`
+	Action         string `json:"action"` // "none" normally, "delete" = self-delete
+}
+
+// sendCleanupConfirm is the Agent's last message before self-deleting:
+// it tells the centre it removed itself. Best effort only — a failure
+// here must never block or retry the deletion.
+func sendCleanupConfirm(cfg Config) {
+	url := strings.TrimRight(cfg.CentreURL, "/") + "/api/hosts/" + cfg.AgentID + "/cleanup-confirm"
+	req, err := http.NewRequest(http.MethodPost, url, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-Agent-Token", cfg.Token)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// handleDeleteAction runs when the centre answers a report with
+// action="delete": confirm the cleanup, self-delete, then exit.
+// It only returns when no deletion was requested.
+func handleDeleteAction(cfg Config, configPath string, resp *reportResponse) {
+	if resp == nil || resp.Action != "delete" {
+		return
+	}
+	log.Println("centre asked this agent to delete itself; confirming and self-deleting")
+	sendCleanupConfirm(cfg)
+	bin, _ := os.Executable()
+	if err := selfDelete(cfg, configPath, bin); err != nil {
+		log.Printf("self-delete: %v", err)
+	}
+	os.Exit(0)
 }
 
 func sendBatch(cfg Config, batch reportBatch) (*reportResponse, error) {
@@ -243,10 +277,12 @@ func main() {
 		}
 		// Retry spooled batches first (oldest first, idempotent by batch_id).
 		for _, old := range spool.list() {
-			if _, err := sendBatch(cfg, old); err != nil {
+			resp, err := sendBatch(cfg, old)
+			if err != nil {
 				log.Printf("spool retry failed: %v", err)
 				break
 			}
+			handleDeleteAction(cfg, *configPath, resp)
 			spool.remove(old.BatchID)
 		}
 		resp, err := sendBatch(cfg, batch)
@@ -256,6 +292,7 @@ func main() {
 			state.LastReportOK = false
 			state.LastReportErr = err.Error()
 		} else {
+			handleDeleteAction(cfg, *configPath, resp)
 			if resp.AgentToken != "" {
 				cfg.Token = resp.AgentToken
 				if err := saveToken(*configPath, resp.AgentToken); err != nil {

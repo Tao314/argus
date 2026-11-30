@@ -8,6 +8,9 @@
  *    cpu:{avg,max,latest,p95},
  *    latest:{cpu_pct,mem_pct,disk_pct,disk_mount,load1,load5,load15,uptime_sec}}
  *  POST /api/hosts            -> {agent_id,name,bootstrap_token,install_command}
+ *  POST /api/hosts/{id}/reissue-install -> {agent_id,name,bootstrap_token,install_command}
+ *  DELETE /api/hosts/{id}     -> {deleted:true, agent_id} (same for unknown ids)
+ *  GET  /api/hosts?deleted=1  -> deleted hosts only (with deleted_at, cleanup_confirmed)
  *  POST /api/auth/send-code   {email,purpose:"register"} -> {sent:true}
  *  POST /api/auth/register    {email,code,password} -> {token,user}
  *  POST /api/auth/login       {email,password} -> {token,user}
@@ -27,6 +30,7 @@
   var STATUS_CLASS = { Normal: "normal", Warning: "warning", Critical: "critical", Offline: "offline" };
   var pollTimer = null;
   var currentDetailId = null;
+  var showDeleted = false;
   var range = "1h"; // shared history range for the whole detail page (1h/24h/7d)
 
   function $(s, r) { return (r || document).querySelector(s); }
@@ -195,8 +199,8 @@
 
   /* ---------- overview ---------- */
   function loadOverview() {
-    api("/api/hosts").then(function (data) {
-      renderOverview(data.hosts || []);
+    api("/api/hosts" + (showDeleted ? "?deleted=1" : "")).then(function (data) {
+      renderOverview(data.hosts || [], showDeleted);
     }).catch(function (e) {
       if (e.status === 401) { logout(); return; }
       var c = $("#hosts-grid");
@@ -209,7 +213,7 @@
       '</span><span class="metric-value">' + fmtPct(value) + "</span></div>" +
       '<div class="bar ' + barClass(value, status) + '"><i style="width:' + pct + '%"></i></div></div>';
   }
-  function renderOverview(hosts) {
+  function renderOverview(hosts, deletedView) {
     var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
     hosts.forEach(function (h) { if (counts[h.status] !== undefined) counts[h.status] += 1; });
     $("#stat-total").textContent = hosts.length;
@@ -219,7 +223,7 @@
     $("#stat-offline").textContent = counts.Offline;
     var grid = $("#hosts-grid");
     if (!hosts.length) {
-      grid.innerHTML = '<div class="card empty">' + esc(t("no_hosts")) + "</div>";
+      grid.innerHTML = '<div class="card empty">' + esc(deletedView ? t("deleted_empty") : t("no_hosts")) + "</div>";
       return;
     }
     grid.innerHTML = hosts.map(function (h) {
@@ -229,8 +233,21 @@
         : "↓ " + fmtNum(h.net_rx_mbps, " Mbps") + "  ↑ " + fmtNum(h.net_tx_mbps, " Mbps");
       var scope = h.metric_scope === "container"
         ? '<span class="faint"> · ' + esc(t("scope_container")) + "</span>" : "";
+      var badge = deletedView
+        ? '<span class="badge badge-offline"><i class="bi">⊘</i>' + esc(t("deleted_badge")) + "</span>"
+        : statusBadge(h.status);
+      var foot = deletedView
+        ? '<div class="muted" style="margin-top:4px">' +
+          esc(h.cleanup_confirmed ? t("cleanup_confirmed") : t("cleanup_pending")) +
+          (h.deleted_at ? " · " + fmtTime(h.deleted_at) : "") + "</div>"
+        : (off
+          ? '<div class="muted" style="margin-top:4px">⚠ ' + esc(t("last_known")) + " · " + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>"
+          : '<div class="muted" style="margin-top:4px">' + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>") +
+          '<div class="row" style="margin-top:10px">' +
+          '<button class="btn btn-secondary btn-sm" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
+          '<button class="btn btn-danger btn-sm" data-act="delete">' + esc(t("delete_host")) + "</button></div>";
       return '<article class="card host-card' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
-        '<div class="row-between"><b>' + esc(h.name) + "</b>" + statusBadge(h.status) + "</div>" +
+        '<div class="row-between"><b>' + esc(h.name) + "</b>" + badge + "</div>" +
         '<div class="muted">' + esc(h.os || "") + (h.arch ? " · " + esc(h.arch) : "") + scope + "</div>" +
         metricBar(t("cpu"), h.cpu_pct, h.status) +
         metricBar(t("memory"), h.mem_pct, h.status) +
@@ -239,13 +256,19 @@
         '<div class="metric"><div class="metric-label"><span>' + esc(t("load1")) + '</span><span class="metric-value">' + fmtNum(h.load1) + "</span></div></div>" +
         '<div class="muted" style="margin-top:8px">' + esc(t("uptime")) + ": " + fmtUptime(h.uptime_sec) +
         " · " + esc(t("agent_version")) + ": " + esc(h.agent_version || "N/A") + "</div>" +
-        (off
-          ? '<div class="muted" style="margin-top:4px">⚠ ' + esc(t("last_known")) + " · " + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>"
-          : '<div class="muted" style="margin-top:4px">' + esc(t("last_seen")) + ": " + fmtTime(h.last_report_at) + "</div>") +
+        foot +
         "</article>";
     }).join("");
     $all(".host-card", grid).forEach(function (el) {
-      el.addEventListener("click", function () { go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id"))); });
+      el.addEventListener("click", function (e) {
+        if (e.target.closest("button")) return; // action buttons handle themselves
+        if (showDeleted) return; // deleted hosts have no detail page
+        go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id")));
+      });
+      var re = el.querySelector('[data-act="reissue"]');
+      if (re) re.addEventListener("click", function (e) { e.stopPropagation(); openReissueModal(el.getAttribute("data-id")); });
+      var del = el.querySelector('[data-act="delete"]');
+      if (del) del.addEventListener("click", function (e) { e.stopPropagation(); openDeleteModal(el.getAttribute("data-id")); });
     });
   }
 
@@ -282,6 +305,8 @@
       '<button class="btn btn-secondary btn-sm" id="btn-restart">' + esc(t("restart_agent")) + "</button>" +
       '<button class="btn btn-tertiary" id="btn-logs">' + esc(t("view_logs")) + "</button>" +
       '<button class="btn btn-tertiary" id="btn-mute">' + esc(t("mute_alerts")) + "</button>" +
+      '<button class="btn btn-secondary btn-sm" id="btn-reissue">' + esc(t("reissue_install")) + "</button>" +
+      '<button class="btn btn-danger btn-sm" id="btn-delete-host">' + esc(t("delete_host")) + "</button>" +
       "</div></section>" +
 
       '<section class="card"><h2>' + esc(t("sec_summary")) + "</h2>" +
@@ -356,6 +381,48 @@
     $("#btn-restart").addEventListener("click", function () { openConfirm(d); });
     $("#btn-logs").addEventListener("click", function () { toast(t("coming_soon")); });
     $("#btn-mute").addEventListener("click", function () { toast(t("mute_note")); });
+    $("#btn-reissue").addEventListener("click", function () { openReissueModal(d.agent_id); });
+    $("#btn-delete-host").addEventListener("click", function () { openDeleteModal(d.agent_id, d.name); });
+  }
+  /* Reissue: new one-time token + install command, old tokens die at once. */
+  function openReissueModal(agentId) {
+    api("/api/hosts/" + encodeURIComponent(agentId) + "/reissue-install", { method: "POST", body: {} })
+      .then(function (data) {
+        var back = document.createElement("div");
+        back.className = "modal-backdrop";
+        back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("reissue_install")) + "</h2>" +
+          '<p class="muted">' + esc(t("reissued_ok")) + "</p>" +
+          '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono">' + esc(data.install_command) + "</div></div>" +
+          '<div class="modal-actions"><button class="btn btn-secondary" id="ri-copy">' + esc(t("copy_cmd")) + '</button>' +
+          '<button class="btn btn-primary" id="ri-close">' + esc(t("add_finish")) + "</button></div></div>";
+        document.body.appendChild(back);
+        function close() { back.remove(); }
+        $("#ri-close", back).addEventListener("click", close);
+        back.addEventListener("click", function (e) { if (e.target === back) close(); });
+        $("#ri-copy", back).addEventListener("click", function () {
+          copyText(data.install_command).then(function () { toast(t("copied")); })
+            .catch(function () { toast(t("copy_failed")); });
+        });
+      }).catch(function (e) { toast(e.message); });
+  }
+  /* Delete: danger confirm; the Agent self-deletes on its next report. */
+  function openDeleteModal(agentId, name) {
+    var back = document.createElement("div");
+    back.className = "modal-backdrop";
+    back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("confirm_delete_title")) + "</h2>" +
+      "<p>" + esc(t("confirm_delete_body")) + "</p>" +
+      '<div class="modal-actions"><button class="btn btn-secondary" id="del-cancel">' + esc(t("cancel")) + "</button>" +
+      '<button class="btn btn-danger" id="del-ok">' + esc(t("delete_host")) + "</button></div></div>";
+    document.body.appendChild(back);
+    function close() { back.remove(); }
+    $("#del-cancel", back).addEventListener("click", close);
+    back.addEventListener("click", function (e) { if (e.target === back) close(); });
+    $("#del-ok", back).addEventListener("click", function () {
+      var btn = $("#del-ok", back); btn.disabled = true;
+      api("/api/hosts/" + encodeURIComponent(agentId), { method: "DELETE" })
+        .then(function () { close(); toast(t("host_deleted_ok")); currentDetailId = null; go("#/overview"); route(); })
+        .catch(function (e) { btn.disabled = false; toast(e.message); });
+    });
   }
   function openConfirm(d) {
     var back = document.createElement("div");
@@ -512,6 +579,11 @@
     bindSettings();
     $("#btn-add-server").addEventListener("click", openAddModal);
     $("#btn-refresh").addEventListener("click", loadOverview);
+    $("#btn-show-deleted").addEventListener("click", function () {
+      showDeleted = !showDeleted;
+      $("#btn-show-deleted").textContent = t(showDeleted ? "hide_deleted" : "show_deleted");
+      loadOverview();
+    });
     $("#btn-back").addEventListener("click", function () { go("#/overview"); });
     $("#nav-overview").addEventListener("click", function () { go("#/overview"); });
     $("#nav-settings").addEventListener("click", function () { go("#/settings"); });

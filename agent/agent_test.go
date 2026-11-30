@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -100,6 +101,56 @@ func TestSpoolRoundTripAndPrune(t *testing.T) {
 	sp.remove(b.BatchID)
 	if sp.count() != 0 {
 		t.Fatal("remove did not clear spool")
+	}
+}
+
+func TestReportActionDeleteParsing(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		want string
+	}{
+		{`{"accepted":true,"action":"none"}`, "none"},
+		{`{"accepted":false,"action":"delete"}`, "delete"},
+		{`{"accepted":true}`, ""}, // older centre: no action field
+	} {
+		var r reportResponse
+		if err := json.Unmarshal([]byte(tc.body), &r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Action != tc.want {
+			t.Fatalf("body %s: action = %q, want %q", tc.body, r.Action, tc.want)
+		}
+	}
+}
+
+func TestSelfDeleteRemovesFiles(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("Linux self-delete paths only; Windows uses an uninstall script")
+	}
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	binPath := filepath.Join(dir, "argus-agent")
+	spoolDir := filepath.Join(dir, "spool")
+	stateFile := filepath.Join(dir, "state.json")
+	for _, p := range []string{cfgPath, binPath, stateFile} {
+		if err := os.WriteFile(p, []byte("x"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(spoolDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(spoolDir, "b_1.json"), []byte("{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{SpoolDir: spoolDir, StateFile: stateFile}
+	if err := selfDelete(cfg, cfgPath, binPath); err != nil {
+		t.Fatalf("selfDelete: %v", err)
+	}
+	for _, p := range []string{cfgPath, binPath, spoolDir, stateFile} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("%s still exists after self-delete", p)
+		}
 	}
 }
 

@@ -82,7 +82,23 @@ def _require_admin(user: User = Depends(_current_user)) -> User:
 @asynccontextmanager
 async def _lifespan(_app):
     Base.metadata.create_all(bind=engine)
+    _ensure_host_lifecycle_columns()
     yield
+
+
+def _ensure_host_lifecycle_columns():
+    """No Alembic yet: add the Phase 5 lifecycle columns to a pre-existing
+    hosts table. Idempotent; create_all already handles fresh databases."""
+    from sqlalchemy import text
+    with engine.begin() as conn:
+        existing = {row[1] for row in conn.execute(text("PRAGMA table_info(hosts)"))}
+        for col, ddl in (
+            ("deleted", "ALTER TABLE hosts ADD COLUMN deleted BOOLEAN NOT NULL DEFAULT 0"),
+            ("deleted_at", "ALTER TABLE hosts ADD COLUMN deleted_at DATETIME"),
+            ("cleanup_confirmed", "ALTER TABLE hosts ADD COLUMN cleanup_confirmed BOOLEAN NOT NULL DEFAULT 0"),
+        ):
+            if col not in existing:
+                conn.execute(text(ddl))
 
 
 app = FastAPI(title="Argus", version=APP_VERSION, lifespan=_lifespan)
@@ -241,6 +257,12 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     tenant = _tenant(x_tenant_id)
     host = _get_host(db, tenant, agent_id)
     issued = _authenticate(host, x_agent_token)
+    if host.deleted:
+        # Deleted host: no points stored, tell the Agent to self-delete.
+        db.commit()  # persist any bootstrap consumption above
+        return {"accepted": False, "duplicate": False, "points_stored": 0,
+                "agent_token": issued, "desired_version": APP_VERSION,
+                "action": "delete"}
     existing = db.execute(
         select(MetricBatch).where(MetricBatch.tenant_id == tenant,
                                   MetricBatch.host_id == host.id,
@@ -249,7 +271,8 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     if existing is not None:
         db.commit()  # persist bootstrap consumption, not the duplicate points
         return {"accepted": True, "duplicate": True, "points_stored": 0,
-                "agent_token": issued, "desired_version": APP_VERSION}
+                "agent_token": issued, "desired_version": APP_VERSION,
+                "action": "none"}
     now = datetime.now(timezone.utc)
     db.add(MetricBatch(tenant_id=tenant, host_id=host.id,
                        batch_id=body.batch_id, point_count=len(body.points)))
@@ -289,7 +312,71 @@ def report(agent_id: str, body: ReportBatch, db: Session = Depends(get_session),
     host.spool_backlog = body.spool_backlog
     db.commit()
     return {"accepted": True, "duplicate": False, "points_stored": stored,
-            "agent_token": issued, "desired_version": APP_VERSION}
+            "agent_token": issued, "desired_version": APP_VERSION,
+            "action": "none"}
+
+
+@app.post("/api/hosts/{agent_id}/reissue-install", response_model=HostRegistered)
+def reissue_install(agent_id: str, request: Request,
+                    db: Session = Depends(get_session),
+                    user: User = Depends(_current_user),
+                    x_tenant_id: str | None = Header(default=None)):
+    """Re-issue the install command for a host: a fresh one-time bootstrap
+    token (the old bootstrap AND persistent tokens stop working at once);
+    agent_id stays the same, centre address is auto-detected as usual."""
+    tenant = _tenant(x_tenant_id)
+    host = _get_host(db, tenant, agent_id)
+    if host.deleted:
+        raise HTTPException(status_code=404, detail="host not found")
+    token = new_token()
+    host.bootstrap_token_hash = token_hash(token)
+    host.bootstrap_used = False
+    host.agent_token_hash = ""
+    db.commit()
+    return HostRegistered(agent_id=host.agent_id, name=host.name,
+                          bootstrap_token=token,
+                          install_command=install_command(host.agent_id, token,
+                                                          request))
+
+
+@app.delete("/api/hosts/{agent_id}")
+def delete_host(agent_id: str, db: Session = Depends(get_session),
+                user: User = Depends(_current_user),
+                x_tenant_id: str | None = Header(default=None)):
+    """Soft-delete a host. The row and its last-known data are kept for
+    reference; the Agent self-deletes when it next reports. Unknown ids
+    and already-deleted hosts return the exact same response, so the
+    endpoint never reveals whether a host exists."""
+    tenant = _tenant(x_tenant_id)
+    host = db.execute(
+        select(Host).where(Host.tenant_id == tenant, Host.agent_id == agent_id)
+    ).scalar_one_or_none()
+    if host is not None and not host.deleted:
+        host.deleted = True
+        host.deleted_at = datetime.now(timezone.utc)
+        host.cleanup_confirmed = False
+        db.commit()
+    return {"deleted": True, "agent_id": agent_id}
+
+
+@app.post("/api/hosts/{agent_id}/cleanup-confirm")
+def cleanup_confirm(agent_id: str, db: Session = Depends(get_session),
+                    x_agent_token: str = Header(default=""),
+                    x_tenant_id: str | None = Header(default=None)):
+    """The Agent's last message before self-deleting: confirm it removed
+    itself. Idempotent; also returns ok for unknown / not-deleted hosts
+    so the endpoint reveals nothing."""
+    tenant = _tenant(x_tenant_id)
+    host = db.execute(
+        select(Host).where(Host.tenant_id == tenant, Host.agent_id == agent_id)
+    ).scalar_one_or_none()
+    if host is None:
+        raise HTTPException(status_code=404, detail="host not found")
+    _authenticate(host, x_agent_token)
+    if host.deleted and not host.cleanup_confirmed:
+        host.cleanup_confirmed = True
+        db.commit()
+    return {"ok": True}
 
 
 def _latest_point(db: Session, tenant: str, host_id: int):
@@ -302,11 +389,13 @@ def _latest_point(db: Session, tenant: str, host_id: int):
 
 @app.get("/api/hosts")
 def list_hosts(db: Session = Depends(get_session),
+               deleted: bool = False,
                x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
     now = datetime.now(timezone.utc)
     hosts = db.execute(
-        select(Host).where(Host.tenant_id == tenant)
+        select(Host).where(Host.tenant_id == tenant,
+                           Host.deleted == deleted)
         .order_by(Host.created_at)).scalars().all()
     rows = []
     for host in hosts:
@@ -328,6 +417,9 @@ def list_hosts(db: Session = Depends(get_session),
             "uptime_sec": latest.uptime_sec if latest else None,
             "agent_version": host.agent_version,
             "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+            "deleted": host.deleted,
+            "deleted_at": host.deleted_at.isoformat() if host.deleted_at else None,
+            "cleanup_confirmed": host.cleanup_confirmed,
         })
     rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
                              r["last_report_at"] or ""))
@@ -339,6 +431,10 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
                 x_tenant_id: str | None = Header(default=None)):
     tenant = _tenant(x_tenant_id)
     host = _get_host(db, tenant, agent_id)
+    if host.deleted:
+        # Deleted hosts are gone from the normal detail view; see the
+        # deleted list (?deleted=1) instead.
+        raise HTTPException(status_code=404, detail="host not found")
     now = datetime.now(timezone.utc)
     points = db.execute(
         select(MetricPoint).where(MetricPoint.tenant_id == tenant,

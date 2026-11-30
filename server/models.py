@@ -36,6 +36,12 @@ class Host(Base):
     report_interval_sec: Mapped[int] = mapped_column(Integer, default=60)
     sample_interval_sec: Mapped[int] = mapped_column(Integer, default=5)
     last_report_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Lifecycle (Phase 5): soft-delete only, never a physical row delete.
+    # deleted = user asked to delete; the Agent self-deletes on its next
+    # report and then confirms, setting cleanup_confirmed.
+    deleted: Mapped[bool] = mapped_column(Boolean, default=False)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cleanup_confirmed: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
 
 
