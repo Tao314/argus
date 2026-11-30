@@ -8,13 +8,14 @@
  *    load1,load5,load15,uptime_sec,swap_pct,disk_read_mbps,disk_write_mbps}],
  *    processes:[{pid,name,cpu_pct,mem_mb}]}], total}
  *    points = the latest report batch (<=12), oldest first; the overview
- *    plays it back so the table looks live between the Agent's reports
+ *    plays it back so the cards look live between the Agent's reports
  *    (default 10 s sample, 120 s report, 12 real points per batch).
- *    The overview is a compact table: one row per host (status, node,
- *    IP, CPU, memory, disk, network, Load, uptime, actions) plus a
- *    second row of supplementary info (Swap, disk I/O, top process,
- *    Agent version, system, last update). The Agent never reports a
- *    total process count or cumulative traffic, so those are not shown.
+ *    The overview is one card per host (status strip + tinted header,
+ *    name + specs, status badge, CPU / memory / disk columns, footer
+ *    with network / Load / uptime / Agent) plus a collapsed extra layer
+ *    (Swap, disk I/O, top process, Agent version, specs). The Agent
+ *    never reports a total process count or cumulative traffic, so those
+ *    are not shown.
  *    Playback is 1 s interpolation: between two adjacent real points the
  *    Playback is 1 s interpolation: between two adjacent real points the
  *    displayed value moves one linear step per second; a real point is
@@ -145,7 +146,7 @@
     $("#topbar").style.display = view === "login" ? "none" : "";
     var page = document.querySelector(".page");
     // Detail charts use the wider 1440px layout (§16); the overview
-    // table uses 1320px; other views stay 1080px.
+    // cards use 1320px; other views stay 1080px.
     if (page) page.classList.toggle("detail-page", view === "detail");
     if (page) page.classList.toggle("overview-page", view === "overview");
     currentView = view;
@@ -310,30 +311,37 @@
       if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
     });
   }
-  // Mini progress bar + percentage for one table cell, stacked:
-  // label + value on top, 4px bar below. The label only shows on
-  // mobile (desktop has the column header). The <i> keeps the 1 s
-  // linear width transition from style.css (.bar > i); the offline
-  // bar (.bar.off) has transition:none.
-  function miniBar(field, value, status, label, tail) {
-    var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    return '<div class="cell-bar"><div class="cb-top"><span class="cb-label">' + esc(label) + '</span>' +
-      '<span class="metric-value" data-field="' + field + '">' + fmtPct(value) + "</span></div>" +
-      '<div class="bar ' + barClass(value, status) + '"><i data-bar="' + field + '" style="width:' + pct + '%"></i></div>' + (tail || "") + "</div>";
-  }
-  // Mobile auxiliary row (one line, 11px muted): IP + network +
-  // Load 1 + Uptime + Last Seen. Shown only below 900px; on desktop
-  // these are main-row columns and this row is hidden by CSS.
-  // Values carry data-field so the 1 s tick updates them in place.
-  function auxRowHTML(h) {
-    var net = (h.net_rx_mbps == null && h.net_tx_mbps == null)
+  // Network rate text for the card footer: "↓ 12.4 ↑ 2.1 Mbps", or
+  // N/A when nothing was reported. The unit lives inside the text so
+  // the 1 s tick can replace the whole span without leaving a stray
+  // "Mbps" behind a N/A.
+  function netText(rx, tx) {
+    return (rx == null && tx == null)
       ? "N/A"
-      : "↓ " + fmtNum(h.net_rx_mbps) + " ↑ " + fmtNum(h.net_tx_mbps);
-    return '<span class="aux-item aux-ip" data-copy="' + esc(h.last_report_ip || "") + '" title="' + esc(h.last_report_ip || "N/A") + '">' + esc(h.last_report_ip || "N/A") + "</span>" +
-      '<span class="aux-item"><span data-field="net">' + esc(net) + "</span></span>" +
-      '<span class="aux-item">L <span data-field="load1">' + fmtNum(h.load1) + "</span></span>" +
-      '<span class="aux-item"><span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></span>" +
-      '<span class="aux-item"><span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' + esc(fmtRel(h.last_report_at)) + "</span></span>";
+      : "↓ " + fmtNum(rx) + " ↑ " + fmtNum(tx) + " Mbps";
+  }
+  // One metric column of a host card: label above, big value, 6px bar
+  // below. The three columns share the row equally (flex:1, min-width:0
+  // in CSS), so a label or a value can never paint over its neighbours
+  // — the old mobile table's 56px fixed columns did exactly that.
+  // The <i> keeps the 1 s linear width transition from style.css
+  // (.bar > i); the offline bar (.bar.off) has transition:none.
+  function metricBlock(field, value, status, label, tail) {
+    var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
+    return '<div class="hc-metric"><span class="hm-label">' + esc(label) + "</span>" +
+      '<span class="hm-value-row"><span class="hm-value" data-field="' + field + '">' + fmtPct(value) + "</span>" +
+      (tail || "") + "</span>" +
+      '<div class="bar ' + barClass(value, status) + '"><i data-bar="' + field + '" style="width:' + pct + '%"></i></div></div>';
+  }
+  // Card header spec line: "Linux · 2 vCPU · 4 GB". Unknown parts are
+  // omitted, never shown as N/A; an empty spec drops the whole line.
+  function specText(h) {
+    var parts = [];
+    if (h.os) parts.push(h.os);
+    if (h.cpu_cores) parts.push(h.cpu_cores + " vCPU");
+    if (h.mem_total_gb) parts.push(fmtNum(h.mem_total_gb, " GB"));
+    if (h.metric_scope === "container") parts.push(t("scope_container"));
+    return parts.join(" · ");
   }
   // Expandable extra layer (Swap, disk I/O, top process, Agent,
   // specs). Items with no data are omitted, never zero-filled or
@@ -369,83 +377,84 @@
     $("#stat-total").textContent = hosts.length;
     $("#stat-normal").textContent = counts.Normal;
     $("#stat-warning").textContent = counts.Warning;
-    $("#stat-critical").textContent = counts.Critical;
-    $("#stat-offline").textContent = counts.Offline;
+    // Fourth stat card is "abnormal" (Critical + Offline), so the four
+    // cards always add up to the total; the split is spelled out below.
+    $("#stat-abnormal").textContent = counts.Critical + counts.Offline;
+    $("#stat-abnormal-sub").textContent =
+      t("status_critical") + " " + counts.Critical + " · " + t("status_offline") + " " + counts.Offline;
+    var hc = $("#hosts-count");
+    if (hc) hc.textContent = hosts.length;
     var grid = $("#hosts-grid");
     if (!hosts.length) {
       grid.innerHTML = '<div class="card empty">' + esc(deletedView ? t("deleted_empty") : t("no_hosts")) + "</div>";
       overviewSig = ""; playback = {};
       return;
     }
-    // Rebuild the table only when the host set or a status changes.
+    // Rebuild the cards only when the host set or a status changes.
     // (Order-insensitive: within one status the backend order moves
-    // with last_report_at, and that must not reshuffle the rows.)
+    // with last_report_at, and that must not reshuffle the cards.)
     // Otherwise the 1 s display tick only updates numbers in place, so
-    // the rows never flicker or jump while the values move.
+    // the cards never flicker or jump while the values move.
     var sig = hosts.map(function (h) { return h.agent_id + ":" + h.status; }).sort().join("|") +
       (deletedView ? "|del" : "");
     if (sig === overviewSig && grid.children.length) return;
     overviewSig = sig;
-    // Compact list, one host per main row (ChatGPT layout design
-    // ~/workspace/argus-overview-layout-design.md, §11): desktop is
-    // a single-row table (status, node, IP, CPU, RAM, Disk, network,
-    // Load, Uptime, Last Seen + expand); below 900px the same rows
-    // become a two-line list (main row + auxiliary row, extra layer
-    // collapsed by default). The backend already sorts abnormal-first
-    // (Offline > Critical > Warning > Normal). Reissue / delete live
-    // in the expand layer (and on the detail page), not as small
-    // buttons on the main row.
-    var head = '<div class="table-wrap hosts-table-wrap"><table class="hosts-table"><thead><tr>' +
-      "<th>" + esc(t("th_status")) + "</th>" +
-      "<th>" + esc(t("th_node")) + "</th>" +
-      '<th class="col-ip">IP</th>' +
-      "<th>" + esc(t("cpu")) + "</th>" +
-      "<th>" + esc(t("memory")) + "</th>" +
-      '<th class="col-disk">' + esc(t("disk")) + "</th>" +
-      "<th>" + esc(t("network")) + " (Mbps)</th>" +
-      "<th>" + esc(t("load")) + "</th>" +
-      "<th>" + esc(t("uptime")) + "</th>" +
-      "<th>" + esc(t("last_seen")) + "</th>" +
-      '<th class="col-x"></th>' +
-      "</tr></thead><tbody>";
-    grid.innerHTML = head + hosts.map(function (h) {
+    // One card per host (design mockup: status strip + tinted header,
+    // name + specs, status badge, CPU / memory / disk columns, footer
+    // with network / Load / uptime / Agent). Colors are Argus scheme A
+    // only — the mockup's vivid red / yellow / green are not copied.
+    // The backend already sorts abnormal-first (Offline > Critical >
+    // Warning > Normal). Reissue / delete live in the expand layer
+    // (and on the detail page), not as small buttons on the card.
+    grid.innerHTML = hosts.map(function (h) {
       var off = h.status === "Offline";
-      var net = (h.net_rx_mbps == null && h.net_tx_mbps == null)
-        ? "N/A"
-        : "↓ " + fmtNum(h.net_rx_mbps) + " ↑ " + fmtNum(h.net_tx_mbps);
-      var scope = h.metric_scope === "container"
-        ? '<span class="faint"> · ' + esc(t("scope_container")) + "</span>" : "";
+      var cls = STATUS_CLASS[h.status] || "offline";
       var badge = deletedView
         ? '<span class="badge badge-offline"><i class="bi">⊘</i>' + esc(t("deleted_badge")) + "</span>"
         : statusBadge(h.status);
-      var nameCell = "<b title=\"" + esc(h.name) + "\">" + esc(h.name) + "</b>" + scope;
+      var spec = specText(h);
+      if (h.last_report_ip) {
+        spec += (spec ? " · " : "") +
+          '<span class="hc-ip mono" data-copy="' + esc(h.last_report_ip) + '" title="' + esc(h.last_report_ip) + '">' +
+          esc(h.last_report_ip) + "</span>";
+      }
       if (deletedView) {
-        nameCell += '<div class="muted" style="font-size:12px">' +
+        spec += (spec ? "<br>" : "") +
           esc(h.cleanup_confirmed ? t("cleanup_confirmed") : t("cleanup_pending")) +
-          (h.deleted_at ? " · " + fmtTime(h.deleted_at) : "") + "</div>";
+          (h.deleted_at ? " · " + esc(fmtTime(h.deleted_at)) : "");
       }
       var expanded = !!expandedHosts[h.agent_id];
-      var main = '<tr class="host-row' + (off ? " offline" : "") + (expanded ? " expanded" : "") + '" data-id="' + esc(h.agent_id) + '">' +
-        '<td class="col-status">' + badge + "</td>" +
-        '<td class="col-name">' + nameCell + "</td>" +
-        '<td class="col-ip mono"><span class="ip-copy" data-copy="' + esc(h.last_report_ip || "") + '" title="' + esc(h.last_report_ip || "N/A") + '">' + esc(h.last_report_ip || "N/A") + "</span></td>" +
-        "<td>" + miniBar("cpu", h.cpu_pct, h.status, t("cpu")) + "</td>" +
-        "<td>" + miniBar("mem", h.mem_pct, h.status, t("memory")) + "</td>" +
-        '<td class="col-disk">' + miniBar("disk", h.disk_pct, h.status, t("disk"),
-          ' <span class="faint" data-field="disk-mount">' + esc(h.disk_mount || "") + "</span>") + "</td>" +
-        '<td class="col-net num"><span class="metric-value" data-field="net">' + esc(net) + "</span></td>" +
-        '<td class="col-load num"><span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
+      return '<article class="host-card st-' + cls + (off ? " offline" : "") + (expanded ? " expanded" : "") +
+        '" data-id="' + esc(h.agent_id) + '">' +
+        '<div class="hc-top" aria-hidden="true"></div>' +
+        '<div class="hc-head"><div class="hc-title">' +
+        '<b class="hc-name" title="' + esc(h.name) + '">' + esc(h.name) + "</b>" +
+        (spec ? '<div class="hc-spec">' + spec + "</div>" : "") +
+        "</div>" + badge +
+        (deletedView ? "" :
+          '<button class="expand-btn" data-act="expand" aria-expanded="' + (expanded ? "true" : "false") +
+          '" aria-label="' + esc(t("expand_extra")) + '">⌄</button>') +
+        "</div>" +
+        '<div class="hc-metrics">' +
+        metricBlock("cpu", h.cpu_pct, h.status, t("cpu")) +
+        metricBlock("mem", h.mem_pct, h.status, t("memory")) +
+        metricBlock("disk", h.disk_pct, h.status, t("disk"),
+          h.disk_mount ? ' <span class="hm-mount" data-field="disk-mount">' + esc(h.disk_mount) + "</span>" : "") +
+        "</div>" +
+        '<div class="hc-foot">' +
+        '<span class="hf-item"><span data-field="net">' + esc(netText(h.net_rx_mbps, h.net_tx_mbps)) + "</span></span>" +
+        '<span class="hf-item">' + esc(t("load")) + ' <span data-field="load1">' + fmtNum(h.load1) + "</span> / " +
         '<span data-field="load5">' + fmtNum(h.load5) + "</span> / " +
-        '<span data-field="load15">' + fmtNum(h.load15) + "</span></td>" +
-        '<td class="col-uptime num"><span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></td>" +
-        '<td class="col-lastseen num"><span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' + esc(fmtRel(h.last_report_at)) + "</span></td>" +
-        '<td class="col-x"><button class="expand-btn" data-act="expand" aria-expanded="' + (expanded ? "true" : "false") + '" aria-label="' + esc(t("expand_extra")) + '">⌄</button></td>' +
-        "</tr>";
-      var sub = '<tr class="row-sub' + (off ? " offline" : "") + '"><td colspan="11">' + auxRowHTML(h) + "</td></tr>";
-      var extra = '<tr class="row-extra' + (off ? " offline" : "") + (expanded ? " open" : "") + '"><td colspan="11">' + extraRowHTML(h) + "</td></tr>";
-      return main + sub + extra;
-    }).join("") + "</tbody></table></div>";
-    $all(".host-row", grid).forEach(function (el) {
+        '<span data-field="load15">' + fmtNum(h.load15) + "</span></span>" +
+        '<span class="hf-item">' + esc(t("uptime")) + ' <span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></span>" +
+        '<span class="hf-item">Agent <span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' +
+        esc(fmtRel(h.last_report_at)) + "</span></span>" +
+        "</div>" +
+        (deletedView ? "" :
+          '<div class="hc-extra' + (expanded ? " open" : "") + '">' + extraRowHTML(h) + "</div>") +
+        "</article>";
+    }).join("");
+    $all(".host-card", grid).forEach(function (el) {
       el.addEventListener("click", function (e) {
         if (e.target.closest("button") || e.target.closest("[data-copy]")) return; // expand / IP copy handle themselves
         if (showDeleted) return; // deleted hosts have no detail page
@@ -457,14 +466,6 @@
         toggleExtra(el.getAttribute("data-id"));
       });
     });
-    $all(".row-sub", grid).forEach(function (el) {
-      el.addEventListener("click", function (e) {
-        if (e.target.closest("[data-copy]")) return; // IP copy handles itself
-        if (showDeleted) return;
-        var main = el.previousElementSibling;
-        if (main) go("#/hosts/" + encodeURIComponent(main.getAttribute("data-id")));
-      });
-    });
     $all("[data-copy]", grid).forEach(function (el) {
       el.addEventListener("click", function (e) {
         e.stopPropagation();
@@ -473,12 +474,11 @@
         copyText(ip).then(function () { toast(t("copied")); }, function () {});
       });
     });
-    $all(".row-extra [data-act]", grid).forEach(function (btn) {
+    $all(".hc-extra [data-act]", grid).forEach(function (btn) {
       btn.addEventListener("click", function (e) {
         e.stopPropagation();
-        var tr = btn.closest("tr");
-        var main = tr ? tr.previousElementSibling.previousElementSibling : null;
-        var id = main ? main.getAttribute("data-id") : null;
+        var card = btn.closest(".host-card");
+        var id = card ? card.getAttribute("data-id") : null;
         if (!id) return;
         if (btn.getAttribute("data-act") === "reissue") openReissueModal(id);
         else openDeleteModal(id);
@@ -486,13 +486,13 @@
     });
   }
   // Expand / collapse one host's extra layer. Expanding never moves
-  // the row, never changes the sort order, and the state survives the
+  // the card, never changes the sort order, and the state survives the
   // next rebuild (renderOverview re-applies it from expandedHosts).
   function toggleExtra(agentId) {
     var card = gridCard(agentId);
     if (!card) return;
-    var extra = card.nextElementSibling && card.nextElementSibling.nextElementSibling;
-    if (!extra || !extra.classList || !extra.classList.contains("row-extra")) return;
+    var extra = card.querySelector(".hc-extra");
+    if (!extra) return;
     var open = !extra.classList.contains("open");
     if (open) { expandedHosts[agentId] = true; extra.classList.add("open"); card.classList.add("expanded"); }
     else { delete expandedHosts[agentId]; extra.classList.remove("open"); card.classList.remove("expanded"); }
@@ -916,17 +916,10 @@
       bar.parentElement.className = "bar " + barClass(value, status);
     }
   }
-  // A host owns three sibling <tr>s: main row, auxiliary row
-  // (mobile only), extra row (collapsed by default). Several fields
-  // (net, load1, uptime, lastseen) exist in both the main row and the
-  // auxiliary row, so updates must touch every match, not just the
-  // first one found in the main row.
+  // A host card holds all of its fields in one <article>, so the 1 s
+  // tick updates every match inside it (each data-field occurs once).
   function hostRows(card) {
-    var rows = [card];
-    var n = card.nextElementSibling;
-    if (n && n.classList && n.classList.contains("row-sub")) { rows.push(n); n = n.nextElementSibling; }
-    if (n && n.classList && n.classList.contains("row-extra")) rows.push(n);
-    return rows;
+    return [card];
   }
   function setFieldAll(rows, field, text) {
     rows.forEach(function (r) {
@@ -939,17 +932,15 @@
     setMetric(card, "mem", vals.mem_pct, h.status);
     setMetric(card, "disk", vals.disk_pct, h.status);
     setFieldAll(rows, "disk-mount", vals.disk_mount || "");
-    setFieldAll(rows, "net", (vals.net_rx_mbps == null && vals.net_tx_mbps == null)
-      ? "N/A"
-      : "↓ " + fmtNum(vals.net_rx_mbps) + " ↑ " + fmtNum(vals.net_tx_mbps));
+    setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
     ["load1", "load5", "load15"].forEach(function (k) {
       setFieldAll(rows, k, fmtNum(vals[k]));
     });
     setFieldAll(rows, "uptime", fmtUptimeShort(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec));
-    // Last Seen (main-row column + auxiliary row): relative time,
-    // full time in the tooltip. Offline rows keep last-known values
-    // (their playback state was deleted in syncPlayback).
+    // Last Seen (card footer): relative time, full time in the
+    // tooltip. Offline cards keep last-known values (their playback
+    // state was deleted in syncPlayback).
     rows.forEach(function (r) {
       $all('[data-field="lastseen"]', r).forEach(function (ls) {
         ls.textContent = fmtRel(h.last_report_at);
@@ -968,7 +959,7 @@
   }
   function gridCard(agentId) {
     var grid = $("#hosts-grid");
-    return grid ? grid.querySelector('.host-row[data-id="' + agentId + '"]') : null;
+    return grid ? grid.querySelector('.host-card[data-id="' + agentId + '"]') : null;
   }
   /* ---------- detail ---------- */
   function loadDetail() {

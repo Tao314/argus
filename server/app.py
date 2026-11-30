@@ -35,6 +35,23 @@ SESSION_TTL = timedelta(days=30)
 _GENERIC_LOGIN_FAIL = "邮箱或密码不正确"
 
 
+def _iso_utc(dt):
+    """Serialize a datetime as ISO-8601 with an explicit UTC offset.
+
+    SQLite drops tzinfo on read, so a value read back is naive UTC
+    without a marker; a naive ISO string makes the browser parse it
+    as local time and Last Seen drifts by the UTC offset (live showed
+    "8 小时前" on hosts that had just reported, in CST = UTC+8).
+    Same fix as compute_status's naive handling and the history
+    endpoint's trailing "Z" — applied here to every ORM-serialized
+    timestamp the frontend consumes."""
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
 def _desired_version_for(agent_id: str, agent_version: str) -> str:
     """Desired Agent version for one host, with stable-hash grayscale.
 
@@ -503,7 +520,7 @@ def _latest_batch_points(db: Session, tenant: str, host_id: int):
         .order_by(MetricPoint.ts.asc(), MetricPoint.id.asc()).limit(12)
     ).scalars().all()
     return batch.batch_id, [{
-        "ts": p.ts.isoformat() if p.ts else None,
+        "ts": _iso_utc(p.ts),
         "cpu_pct": p.cpu_pct, "mem_pct": p.mem_pct,
         "disk_pct": p.disk_pct, "disk_mount": p.disk_mount,
         "net_rx_mbps": p.net_rx_mbps, "net_tx_mbps": p.net_tx_mbps,
@@ -589,9 +606,9 @@ def list_hosts(db: Session = Depends(get_session),
             "batch_id": batch_id,
             "points": points,
             "processes": procs,
-            "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+            "last_report_at": _iso_utc(host.last_report_at),
             "deleted": host.deleted,
-            "deleted_at": host.deleted_at.isoformat() if host.deleted_at else None,
+            "deleted_at": _iso_utc(host.deleted_at),
             "cleanup_confirmed": host.cleanup_confirmed,
         })
     rows.sort(key=lambda r: (STATUS_ORDER[r["status"]],
@@ -631,7 +648,7 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
         "agent_version": host.agent_version,
         "upgrade_status": host.upgrade_status,
         "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
-        "last_report_at": host.last_report_at.isoformat() if host.last_report_at else None,
+        "last_report_at": _iso_utc(host.last_report_at),
         "last_report_ip": host.last_report_ip or None,
         "host_info": {
             "hostname": host.hostname or None,

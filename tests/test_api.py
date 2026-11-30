@@ -116,6 +116,21 @@ def test_overview_row_has_ip_swap_and_disk_io():
     assert row["cpu_model"] is None and row["swap_total_gb"] is None
 
 
+def test_overview_timestamps_carry_utc_offset():
+    # SQLite drops tzinfo on read: a naive ISO string without an
+    # offset makes the browser parse it as local time, so Last Seen
+    # drifts by the UTC offset (live showed "8 小时前" on hosts that
+    # had just reported, in CST = UTC+8). API datetimes must carry
+    # an explicit +00:00.
+    reg = _register("vps-tz")
+    r = _report(reg["agent_id"], reg["bootstrap_token"])
+    assert r.status_code == 200, r.text
+    row = [h for h in client.get("/api/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    assert row["last_report_at"].endswith("+00:00"), row["last_report_at"]
+    assert row["points"][0]["ts"].endswith("+00:00"), row["points"][0]["ts"]
+
+
 def test_version_and_health():
     assert client.get("/api/version").json() == {"version": "0.1.1"}
     assert client.get("/health").json() == {"ok": True}

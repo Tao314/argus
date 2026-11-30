@@ -137,61 +137,79 @@ a { color: var(--primary-text); }
 .badge-critical { color: var(--crit); background: var(--crit-bg); border-color: var(--crit-border); }
 .badge-offline { color: var(--off); background: var(--off-bg); border-color: var(--off-border); }
 
-/* ---------- 总览：紧凑列表（ChatGPT 布局方案 §11） ----------
- * 桌面端（≥900px）单行多列表格，标准行高 56px；手机端（<900px）
- * 两行紧凑列表，主行 34px + 辅助行 24px，标准行高 66px，Swap /
- * 磁盘 I/O / 进程 / Agent / 规格进默认收起的展开层。列表由统一
- * 白容器承载，行间 1px 分隔，不再每台套大白卡片。 */
+/* ---------- 总览：卡片布局（设计稿结构，配色 A） ----------
+ * 一台机子一张卡片：4px 状态色顶栏 + 状态底色顶栏（名称 + 规格 +
+ * 状态徽章）、CPU / 内存 / 磁盘三列（标签在上、大数值、6px 进度条，
+ * 三列 flex:1 等分 + min-width:0，标签与数值永不互相覆盖——旧手机
+ * 端表格 56px 固定列 + nowrap 就是这么挤重叠的）、底部网络 / Load /
+ * 运行时间 / Agent 行；Swap / 磁盘 I/O / 进程 / Agent / 规格进默认
+ * 收起的展开层。桌面端 ≥900px 两列网格；手机端单列。 */
 .page.overview-page { max-width: 1320px; }
-.stat-summary { display: flex; flex-wrap: wrap; gap: 4px 16px; align-items: baseline; padding: 8px 12px; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 12px; font-size: 13px; }
-.stat-summary b { font-size: 15px; }
-.stat-summary .stat-hint { margin-left: auto; color: var(--muted); font-size: 12px; }
-.hosts-table-wrap { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow-x: auto; }
-.hosts-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.hosts-table th, .hosts-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
-.hosts-table thead th { font-size: 12px; color: var(--muted); font-weight: 600; }
-.hosts-table tbody tr:last-child td { border-bottom: 0; }
-.hosts-table td.num { text-align: right; }
-.host-row { cursor: pointer; }
-.host-row:hover { background: var(--sub-bg); }
-.host-row.offline, .host-row.offline + .row-sub, .host-row.offline + .row-sub + .row-extra { background: var(--sub-bg); }
-.host-row.offline .metric-value { color: var(--muted); }
-/* 桌面端标准行高 56px；底边留在展开行/辅助行上，一台机子是一块。 */
-.host-row td { border-bottom: 0; height: 56px; }
-.col-name b { display: block; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.col-ip .ip-copy { cursor: pointer; }
-.col-ip .ip-copy:hover { color: var(--primary-text); text-decoration: underline; }
-.col-x { width: 28px; text-align: center; }
-.expand-btn { background: transparent; border: 0; color: var(--muted); font-size: 14px; line-height: 1; padding: 6px 4px; cursor: pointer; transition: transform 150ms; }
-.host-row.expanded .expand-btn { transform: rotate(180deg); }
-/* 迷你进度条：数值在上、4px 条在下；小标签只在手机端显示。 */
-.cell-bar { display: flex; flex-direction: column; align-items: stretch; gap: 2px; }
-.cb-top { display: flex; align-items: baseline; gap: 4px; }
-.cb-label { display: none; font-size: 10px; color: var(--muted); font-weight: 400; }
-.cell-bar .bar { width: 100%; height: 4px; margin-top: 0; border-radius: 2px; }
-.cell-bar .bar > i { border-radius: 2px; }
-.cell-bar .faint { font-size: 12px; }
-/* 辅助行：只在手机端显示（桌面端这些已是主行列）。 */
-.row-sub { display: none; }
-.row-sub td { font-size: 11px; color: var(--muted); padding: 2px 12px; white-space: normal; }
-.row-sub:hover { background: var(--sub-bg); cursor: pointer; }
-.aux-item + .aux-item::before { content: "·"; margin: 0 6px; color: var(--faint); }
-.aux-item b, .aux-item span[data-field] { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
-.aux-ip { cursor: pointer; }
-.aux-ip:hover { color: var(--primary-text); text-decoration: underline; }
+.page.overview-page .page-head {
+  background: var(--card); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 10px 12px;
+}
+.live-ind { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--ok); font-weight: 600; white-space: nowrap; }
+.live-ind i { font-style: normal; font-size: 10px; }
+/* 统计卡片：总数 / 正常 / 警告 / 异常（严重 + 离线），四张一行。 */
+.stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; }
+.sc-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; }
+.sc-ico { font-style: normal; font-weight: 700; }
+.sc-total { color: var(--primary); }
+.sc-ok { color: var(--ok); }
+.sc-warn { color: var(--warn); }
+.sc-crit { color: var(--crit); }
+.sc-num { display: block; font-size: 28px; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
+.sc-sub { display: block; font-size: 11px; color: var(--muted); white-space: nowrap; }
+.hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
+.hosts-head h2 { margin: 0; }
+/* 服务器卡片网格：手机单列，桌面 ≥900px 两列。 */
+.hosts-grid { display: grid; gap: 12px; grid-template-columns: 1fr; }
+@media (min-width: 900px) { .hosts-grid { grid-template-columns: 1fr 1fr; } }
+.host-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; cursor: pointer; }
+.host-card:hover { border-color: var(--border-strong); }
+.hc-top { height: 4px; }
+.st-normal .hc-top { background: var(--ok); }
+.st-warning .hc-top { background: var(--warn); }
+.st-critical .hc-top { background: var(--crit); }
+.st-offline .hc-top { background: var(--off); }
+.hc-head { display: flex; align-items: flex-start; gap: 8px; padding: 12px 12px 10px; }
+.st-normal .hc-head { background: var(--ok-bg); }
+.st-warning .hc-head { background: var(--warn-bg); }
+.st-critical .hc-head { background: var(--crit-bg); }
+.st-offline .hc-head { background: var(--off-bg); }
+.hc-title { flex: 1; min-width: 0; }
+.hc-name { display: block; font-size: 16px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hc-spec { font-size: 12px; color: var(--muted); margin-top: 2px; word-break: break-word; }
+.hc-ip { cursor: pointer; }
+.hc-ip:hover { color: var(--primary-text); text-decoration: underline; }
+.hc-head .badge { flex-shrink: 0; margin-top: 2px; }
+.expand-btn { background: transparent; border: 0; color: var(--muted); font-size: 14px; line-height: 1; padding: 6px 4px; cursor: pointer; transition: transform 150ms; flex-shrink: 0; }
+.host-card.expanded .expand-btn { transform: rotate(180deg); }
+/* 三列指标：等分、标签在上、大数值、6px 进度条。 */
+.hc-metrics { display: flex; gap: 12px; padding: 12px; }
+.hc-metric { flex: 1 1 0; min-width: 0; }
+.hm-label { display: block; font-size: 12px; color: var(--muted); }
+.hm-value-row { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+.hm-value { flex-shrink: 0; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.hm-mount { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hc-metric .bar { height: 6px; margin-top: 6px; }
+.hc-metric .bar > i { border-radius: 6px; }
+/* 底部信息行：可换行，单项不换行。 */
+.hc-foot { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 0 12px 12px; font-size: 12px; color: var(--muted); }
+.hf-item { white-space: nowrap; }
+.hf-item [data-field] { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
 /* 展开层：默认收起，展开后一行或两行轻量信息 + 操作按钮。 */
-.row-extra { display: none; }
-.row-extra.open { display: table-row; }
-.row-extra td { font-size: 12px; color: var(--muted); padding: 6px 12px 10px; white-space: normal; }
+.hc-extra { display: none; border-top: 1px solid var(--border); padding: 10px 12px; font-size: 12px; color: var(--muted); }
+.hc-extra.open { display: block; }
 .x-item + .x-item::before { content: "|"; margin: 0 8px; color: var(--faint); }
 .x-item b { color: var(--text); font-weight: 500; font-variant-numeric: tabular-nums; }
-.x-actions { float: right; display: inline-flex; gap: 6px; }
+.x-actions { display: flex; gap: 6px; margin-top: 8px; flex-wrap: wrap; }
 .btn-xs { height: 28px; padding: 0 8px; font-size: 12px; }
-.metric { margin-top: 8px; }
-.spark { margin-top: 8px; }
-.spark-svg { width: 100%; height: 36px; display: block; }
-.metric-label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); }
-.metric-value { font-size: 13px; font-weight: 600; color: var(--text); font-variant-numeric: tabular-nums; }
+/* 离线卡片：灰化 + 最后已知值，不用 0 冒充。 */
+.host-card.offline { background: var(--sub-bg); }
+.host-card.offline .hc-name, .host-card.offline .hm-value { color: var(--muted); }
 .bar { height: 8px; background: var(--border); border-radius: 8px; overflow: hidden; margin-top: 4px; }
 .bar > i { display: block; height: 100%; border-radius: 8px; background: var(--ok-bar); transition: width 1s linear; }
 .bar.warn > i { background: var(--warn-bar); }
@@ -282,28 +300,9 @@ table.stat-table tbody tr:last-child td { border-bottom: 0; }
   .topbar { padding: 8px 12px; }
   .user-chip { display: none; }
   .auth-wrap { margin-top: 24px; }
-}
-
-/* ---------- 总览：900px 以下切手机两行紧凑列表（ChatGPT 布局方案 §2/§7） ----------
- * 主行只留状态、节点名、CPU、内存、磁盘 + 展开；辅助行放 IP、网络、
- * Load、运行时间、最后上报；标准行高 66px（主行 34px + 辅助行 24px
- * + 分隔）。360px 屏一行 ≈ 344px，各列一次看全，整页不横向滚动。 */
-@media (max-width: 899px) {
-  .hosts-table { table-layout: fixed; }
-  .hosts-table thead { display: none; }
-  .hosts-table th, .hosts-table td { padding: 2px; }
-  .hosts-table .col-ip, .hosts-table .col-net, .hosts-table .col-load,
-  .hosts-table .col-uptime, .hosts-table .col-lastseen { display: none; }
-  .hosts-table .col-status { width: 48px; }
-  .hosts-table .col-cpu, .hosts-table .col-mem, .hosts-table .col-disk { width: 56px; }
-  .hosts-table .col-x { width: 28px; }
-  .host-row td { height: 34px; }
-  .col-name b { max-width: none; }
-  .badge { font-size: 11px; padding: 2px 4px; gap: 2px; }
-  .cb-label { display: inline; }
-  .cell-bar .faint { display: none; }
-  .row-sub { display: table-row; }
-  .row-sub td { height: 24px; padding: 2px 12px; }
-  .row-extra td { padding: 6px 12px 8px; }
-  .x-actions { float: none; display: flex; margin-top: 6px; }
+  /* 统计卡片四张一行：收紧内边距与字号，360px 屏也放得下。 */
+  .stat-card { padding: 8px; }
+  .sc-label { font-size: 11px; gap: 4px; }
+  .sc-num { font-size: 24px; }
+  .sc-sub { font-size: 10px; }
 }
