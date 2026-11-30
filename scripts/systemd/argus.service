@@ -1,0 +1,29 @@
+[Unit]
+Description=Argus centre (FastAPI)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# WorkingDirectory 按实际部署路径改：仓库 clone 到哪就填哪，
+# 例如 /opt/argus（下面 ExecStart 里的路径也要同步改）。
+WorkingDirectory=/opt/argus
+# EnvironmentFile 可配：SMTP_* 与 ARGUS_PUBLIC_URL 放环境文件里，不进仓库。
+# 文件示例（/etc/argus/argus.env，权限 0600）：
+#   SMTP_HOST=smtp.example.com
+#   SMTP_PORT=465
+#   SMTP_USER=...
+#   SMTP_PASS=...
+#   SMTP_FROM=...
+#   SMTP_SSL=1
+#   EMAIL_AUTH=1
+#   ARGUS_PUBLIC_URL=https://你的域名
+# 未配 EnvironmentFile 时服务仍可启动（走 log mode 发码 + 本地默认地址），
+# 但生产部署务必配好 ARGUS_PUBLIC_URL，否则安装命令里的中心地址不对。
+EnvironmentFile=-/etc/argus/argus.env
+ExecStart=/opt/argus/.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 7000
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

@@ -2,7 +2,10 @@
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -370,8 +373,51 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
     }
 
 
+# --- 静态托管：API 路由之后、静态挂载之前注册，勿调顺序 ---
+# /install.sh 与 /install.ps1 必须先于 StaticFiles 挂载，否则会被静态
+# 文件抢走；根路径 / 同理。安装命令仍走 security.install_command，
+# 中心地址读 ARGUS_PUBLIC_URL（本地默认 http://127.0.0.1:7000），不写死。
+_ROOT_DIR = Path(__file__).resolve().parent.parent
+_WEB_DIR = _ROOT_DIR / "web"
+_SCRIPTS_DIR = _ROOT_DIR / "scripts"
+
+
+@app.get("/")
+def index():
+    index_html = _WEB_DIR / "index.html"
+    if index_html.is_file():
+        return FileResponse(index_html, media_type="text/html")
+    # 前端另一路在做；web/ 为空时也不报错，只给一句提示。
+    return PlainTextResponse(
+        "Argus 中心端已运行，前端尚未部署（web/index.html 不存在）。"
+        "API 见 /api/version、/api/hosts，安装脚本见 /install.sh、/install.ps1。"
+    )
+
+
+@app.get("/install.sh")
+def install_sh():
+    path = _SCRIPTS_DIR / "install.sh"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="install.sh not found")
+    return FileResponse(path, media_type="text/x-sh", filename="install.sh")
+
+
+@app.get("/install.ps1")
+def install_ps1():
+    path = _SCRIPTS_DIR / "install.ps1"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="install.ps1 not found")
+    return FileResponse(path, media_type="text/plain", filename="install.ps1")
+
+
+# 静态前端放最后：只兜底 web/ 下的真实文件；未知 API 路径仍 404
+# （StaticFiles 对不存在的文件返回 404，不会回退到 index.html）。
+if _WEB_DIR.is_dir():
+    app.mount("/", StaticFiles(directory=_WEB_DIR, html=True), name="web")
+
+
 if __name__ == "__main__":
-    # 反代端口：Tristan 2026-11-30 定 7000（fund 8000、vin-rouge 9000）。
+    # 反代端口：7000。
     import uvicorn
 
     uvicorn.run(app, host=os.environ.get("HOST", "127.0.0.1"),

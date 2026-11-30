@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Argus 百眼</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar" id="topbar" style="display:none">
+  <div class="brand">Argus 百眼 <small data-i18n="app_sub">服务器监控</small></div>
+  <nav>
+    <button class="btn btn-tertiary" id="nav-overview" data-i18n="nav_overview">总览</button>
+    <button class="btn btn-tertiary" id="nav-settings" data-i18n="nav_settings">设置</button>
+  </nav>
+  <div class="spacer"></div>
+  <span class="user-chip" id="me-email"></span>
+  <button class="btn btn-tertiary" id="btn-logout" data-i18n="logout">退出登录</button>
+</header>
+
+<main class="page">
+  <!-- 登录 / 注册 -->
+  <section id="view-login" style="display:none">
+    <div class="auth-wrap">
+      <div class="card">
+        <h1 data-i18n="login_title">登录 Argus</h1>
+        <p class="muted" data-i18n="login_sub">使用邮箱和密码登录中心端。</p>
+        <div class="auth-tabs">
+          <span class="selector">
+            <button id="tab-login" class="active" data-i18n="login_submit">登录</button>
+            <button id="tab-register" data-i18n="register_title">注册首位管理员</button>
+          </span>
+        </div>
+        <form id="form-login">
+          <div class="field">
+            <label for="login-email" data-i18n="login_email">邮箱</label>
+            <input id="login-email" type="email" required autocomplete="username">
+          </div>
+          <div class="field">
+            <label for="login-password" data-i18n="login_password">密码</label>
+            <input id="login-password" type="password" required autocomplete="current-password">
+          </div>
+          <div class="err" id="auth-err"></div>
+          <button class="btn btn-primary" id="btn-login" type="submit" style="width:100%" data-i18n="login_submit">登录</button>
+          <p class="muted" style="margin-top:12px"><a href="#" id="link-register" onclick="document.getElementById('tab-register').click();return false;" data-i18n="to_register">还没有账号？去注册首位管理员</a></p>
+        </form>
+        <form id="form-register" style="display:none">
+          <p class="muted" data-i18n="register_sub">系统启用时，第一个注册的用户默认为管理员。</p>
+          <div class="field">
+            <label for="reg-email" data-i18n="register_email">邮箱</label>
+            <input id="reg-email" type="email" required autocomplete="username">
+          </div>
+          <div class="field">
+            <label for="reg-code" data-i18n="register_code">验证码（6 位）</label>
+            <div class="code-row">
+              <div class="field"><input id="reg-code" inputmode="numeric" maxlength="6" minlength="6" required autocomplete="one-time-code"></div>
+              <button class="btn btn-secondary" id="btn-send-code" type="button" data-i18n="send_code">发送验证码</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="reg-password" data-i18n="register_password">密码（至少 8 位）</label>
+            <input id="reg-password" type="password" required minlength="8" autocomplete="new-password">
+          </div>
+          <div class="err" id="auth-err-reg"></div>
+          <button class="btn btn-primary" id="btn-register" type="submit" style="width:100%" data-i18n="register_submit">注册并登录</button>
+          <p class="muted" style="margin-top:12px"><a href="#" onclick="document.getElementById('tab-login').click();return false;" data-i18n="back_to_login">返回登录</a></p>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <!-- 总览 -->
+  <section id="view-overview" style="display:none">
+    <div class="page-head">
+      <h1 data-i18n="overview_title">总览</h1>
+      <button class="btn btn-secondary btn-sm" id="btn-refresh" data-i18n="refresh">刷新</button>
+      <button class="btn btn-primary" id="btn-add-server" data-i18n="add_server">添加服务器</button>
+    </div>
+    <div class="stat-strip">
+      <div class="card"><div class="muted" data-i18n="total_hosts">机器总数</div><b id="stat-total">0</b></div>
+      <div class="card"><div class="muted" data-i18n="status_normal">正常</div><b id="stat-normal">0</b></div>
+      <div class="card"><div class="muted" data-i18n="status_warning">警告</div><b id="stat-warning">0</b></div>
+      <div class="card"><div class="muted" data-i18n="status_critical">严重</div><b id="stat-critical">0</b></div>
+      <div class="card"><div class="muted" data-i18n="status_offline">离线</div><b id="stat-offline">0</b></div>
+    </div>
+    <div class="grid grid-overview" id="hosts-grid"></div>
+  </section>
+
+  <!-- 详情 -->
+  <section id="view-detail" style="display:none">
+    <div class="page-head">
+      <button class="btn btn-secondary btn-sm" id="btn-back" data-i18n="detail_back">返回总览</button>
+      <h1 id="detail-name">—</h1>
+      <span id="detail-status"></span>
+    </div>
+    <div id="detail-body"></div>
+  </section>
+
+  <!-- 设置 -->
+  <section id="view-settings" style="display:none">
+    <div class="page-head"><h1 data-i18n="settings_title">设置</h1></div>
+    <div class="card">
+      <h2 data-i18n="settings_lang">语言</h2>
+      <span class="selector" id="lang-sel">
+        <button data-lang="zh" class="active">中文</button>
+        <button data-lang="en">English</button>
+      </span>
+    </div>
+    <div class="card">
+      <h2 data-i18n="settings_account">账号</h2>
+      <p id="set-account" class="muted">—</p>
+    </div>
+    <div class="card">
+      <h2 data-i18n="settings_alert">告警频率</h2>
+      <p class="na" data-i18n="alert_local_note">本地设置，后端接入中——当前只保存在本浏览器，尚未同步到后端，暂未实际生效。</p>
+      <form id="form-alerts">
+        <div class="field">
+          <label for="set-debounce" data-i18n="alert_debounce">防抖持续时间（分钟）</label>
+          <input id="set-debounce" type="number" min="0" step="1" value="3">
+        </div>
+        <div class="field">
+          <label for="set-dedup" data-i18n="alert_dedup">同一告警去重间隔（分钟）</label>
+          <input id="set-dedup" type="number" min="0" step="1" value="30">
+        </div>
+        <div class="field">
+          <label for="set-rate-min" data-i18n="alert_rate_min">通知限流（条 / 分钟）</label>
+          <input id="set-rate-min" type="number" min="1" step="1" value="10">
+        </div>
+        <div class="field">
+          <label for="set-rate-hour" data-i18n="alert_rate_hour">通知限流（条 / 小时）</label>
+          <input id="set-rate-hour" type="number" min="1" step="1" value="100">
+        </div>
+        <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
+      </form>
+    </div>
+  </section>
+</main>
+
+<script src="i18n.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Email verification codes, mirroring fund-valuation's mechanism.
+"""Email verification codes.
 
 SMTP config comes from environment variables only (never committed, never
 hard-coded): SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS / SMTP_FROM.
@@ -9,7 +9,7 @@ configured. Codes are never logged when real SMTP is configured.
 
 Rules (Tristan 2026-11-30): 6-digit code, 10 min TTL, 60 s cooldown,
 10 sends per email per day, max 5 verify attempts, code stored only as
-SHA-256 hash (same email:purpose:code construction as fund).
+SHA-256 hash.
 """
 import hashlib
 import logging

@@ -1,12 +1,12 @@
 # Argus 百眼
 
-VPS 监控器：对标 ServerStatus + HetrixTools，覆盖两者，目标做多用户 SaaS，每用户至少 20 台客户机。
+VPS 监控器：多用户 SaaS，目标每用户至少 20 台客户机。
 
 - **Agent**：Go 单二进制，5 秒采样（可调 2 秒），1 分钟或 2 分钟一批上报；原始采样点必传，前端按采样间隔回放，看着像 5 秒实时。
 - **中心端**：FastAPI + SQLite（v1.0），v1.1 换 PostgreSQL；多租户数据模型从第一天做（`tenant_id` 全表），v1.0 只做单用户体验，不做计费。
 - **安装**：网页添加机器生成 Agent ID + 一次性 Token，一条命令跑完自动注册；兼容 Debian/Ubuntu、CentOS/Rocky、Windows、macOS，x86_64 + ARM64；OpenWrt 路由器可单独编对应架构版。
-- **展示**：总览抄 ServerStatus 轻卡片（CPU/内存/磁盘/网络/Load，异常优先），详情抄 HetrixTools 分区展开；动静结合：上面当前值 5 秒回放动，下面历史曲线 / Avg / Max / 阈值线 / 事件标记静，全页共享 1h / 24h / 7d。
-- **公开页**：可设置登录可见（默认）或公开可见，像 ServerStatus 那样公开展示；公开页只给状态与基础指标。
+- **展示**：总览轻卡片（CPU/内存/磁盘/网络/Load，异常优先），详情分区展开；动静结合：上面当前值 5 秒回放动，下面历史曲线 / Avg / Max / 阈值线 / 事件标记静，全页共享 1h / 24h / 7d。
+- **公开页**：可设置登录可见（默认）或公开可见，方便公开展示；公开页只给状态与基础指标。
 - **告警**：阈值 + 持续 3 分钟防抖、恢复通知、30 分钟去重；Telegram + Email；防抖、去重间隔、限流均可调。
 - **Agent 韧性**：单个采集模块失效不能拖垮整个 Agent；上报目标机配置 + 失效模块，后台修好后自动更新修复；自动升级带灰度与回滚。
 - **每台功能启用率**：分母只算该系统适用的模块，分子是正常工作的模块。
@@ -37,4 +37,53 @@ v0.1.0：初始骨架，v1.0 开发中（约 20–30 个工作日，见 `docs/pl
 uvicorn server.app:app --host 127.0.0.1 --port 7000
 ```
 
-中心端监听 **7000** 端口（`PORT` 环境变量可改），反代到 `127.0.0.1:7000`。fund 是 8000、vin-rouge 是 9000，别混。
+中心端监听 **7000** 端口（`PORT` 环境变量可改），反代到 `127.0.0.1:7000`。
+
+## 部署
+
+```bash
+git clone https://github.com/Tao314/argus.git
+cd argus
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+配环境变量（写进环境文件 `/etc/argus/argus.env`，权限 0600，不进仓库）：
+
+```bash
+SMTP_HOST=smtp.example.com
+SMTP_PORT=465
+SMTP_USER=...
+SMTP_PASS=...
+SMTP_FROM=...
+SMTP_SSL=1
+EMAIL_AUTH=1
+ARGUS_PUBLIC_URL=https://你的域名
+```
+
+- `EMAIL_AUTH=1` 且配了 SMTP 才真发注册验证码，否则只写日志（log mode）。
+- `ARGUS_PUBLIC_URL` 是部署者自己的中心地址，会自动填进安装命令；
+  不配时本地默认 `http://127.0.0.1:7000`，不写死任何域名。
+
+systemd 启动（单元文件见 `scripts/systemd/argus.service`，`WorkingDirectory`
+与 `ExecStart` 里的 `/opt/argus` 按实际部署路径改）：
+
+```bash
+sudo cp scripts/systemd/argus.service /etc/systemd/system/argus.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now argus.service
+```
+
+nginx 反代 7000（样例见 `scripts/nginx-argus.conf.sample`，`server_name`
+填自己的域名、证书路径按需改；中心端本身只监听 `127.0.0.1:7000`，
+不要把 7000 直接暴露到公网）：
+
+```bash
+sudo cp scripts/nginx-argus.conf.sample /etc/nginx/sites-available/argus
+sudo ln -s /etc/nginx/sites-available/argus /etc/nginx/sites-enabled/argus
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+然后打开域名，注册首位管理员：系统启用后第一个注册的用户默认就是
+管理员；已有用户后自注册关闭，新用户只能由管理员在后台创建。
+注册要邮箱验证码（6 位、10 分钟有效），按上面配好 SMTP 才能收到。

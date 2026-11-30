@@ -1,0 +1,51 @@
+# Argus 中心端 nginx 反代配置样例。
+# 用法：按实际域名与证书路径改好后，放到 /etc/nginx/sites-available/argus，
+# 再 ln -s 到 sites-enabled 并 nginx -t && systemctl reload nginx。
+# 中心端本身只监听 127.0.0.1:7000（见 scripts/systemd/argus.service），
+# 对外只经由 nginx；不要把 7000 直接暴露到公网。
+server {
+    listen 80;
+    # server_name 用占位符，按实际域名改；有多个域名用空格分隔。
+    server_name <你的域名>;
+
+    # Agent 上报与安装脚本下载都走这里；批量上报体不大，
+    # 10m 是常规上限，按需改。
+    client_max_body_size 10m;
+
+    location / {
+        proxy_pass http://127.0.0.1:7000;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        # websocket / 长连接：总览页以后若走 websocket，用得上。
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 300s;
+        proxy_connect_timeout 10s;
+    }
+}
+
+# HTTPS（拿到证书后启用）：把上面 listen 80 的 server 改成 80 跳 443，
+# 下面取消注释，并把证书路径按实际改掉。
+# server {
+#     listen 443 ssl;
+#     server_name <你的域名>;
+#     # 证书路径按需改（certbot 常规位置示例）：
+#     ssl_certificate /etc/letsencrypt/live/<你的域名>/fullchain.pem;
+#     ssl_certificate_key /etc/letsencrypt/live/<你的域名>/privkey.pem;
+#     client_max_body_size 10m;
+#     location / {
+#         proxy_pass http://127.0.0.1:7000;
+#         proxy_http_version 1.1;
+#         proxy_set_header Host $host;
+#         proxy_set_header X-Real-IP $remote_addr;
+#         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#         proxy_set_header X-Forwarded-Proto $scheme;
+#         proxy_set_header Upgrade $http_upgrade;
+#         proxy_set_header Connection "upgrade";
+#         proxy_read_timeout 300s;
+#         proxy_connect_timeout 10s;
+#     }
+# }

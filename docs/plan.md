@@ -10,13 +10,13 @@
 - 采样：默认 5 秒，可调 2 秒（按机器/按用户，不是全局）
 - 上报：1 分钟或 2 分钟一批；批大小 = 上报间隔 / 采样间隔（60/5=12、120/5=24、60/2=30、120/2=60）
 - 前端回放：回放步长 = 采样间隔，5 秒一跳（2 秒采样就 2 秒一跳），一批播完下一批正好到；延迟超一批直接跳最新，断线 <2 分钟补播、>2 分钟跳最新
-- 安装：HetrixTools 式 ID 模式，网页添加机器生成 Agent ID + 一次性 Bootstrap Token，一条命令跑完自动注册
+- 安装：ID 模式，网页添加机器生成 Agent ID + 一次性 Bootstrap Token，一条命令跑完自动注册
 - 兼容：Debian/Ubuntu、CentOS/Rocky、Windows、macOS，x86_64 + ARM64
 - Agent 自动升级、故障自报（后台远程处理）、首次安装就能启用（硬指标 ≥95%，主 Linux ≥98%，≤2 分钟，首次上报 ≤90 秒，手动调整 0 次）
 - 现有 VPS：2 核、962M 内存（可用 390M，Swap 已用 286M）、46G 磁盘（剩 32G）；1 分钟上报时我方估算稳妥 150-250 台、上限 300-400 台
 
 ## ChatGPT 核心结论
-- 不抄 status.sh、不抄 HetrixTools SaaS 重架构
+- 轻量架构，不搞重型 SaaS 架构
 - 中心端：FastAPI + SQLite（WAL + SQLAlchemy + Alembic），v1.0 先 SQLite，v1.1 换 PostgreSQL
 - Agent：第 4 轮改成 Go 单二进制（推翻第 1 轮 Python + psutil），gopsutil + modernc.org/sqlite（纯 Go，无 CGO），客户机不用装 Python/pip
 - 多租户从第一天就做数据模型（tenant_id 全表全查询），v1.0 只实现单用户体验，不做计费/复杂权限/分片；事后改多租户成本极高，一开始做只多约 20% 工作量
@@ -35,7 +35,7 @@
 ## P1 / P2
 - P1：自定义变量、批量规则模板、维护窗口、状态页、SSL/DNS/域名到期、公共 API、服务端口/进程监控、Agent 内部健康
 - P2：RBL、SNDS、独立外部 Probe、AI 根因分析（MCP）、高级报表、计费、Slack/Discord、日志关联、Agent 自动修复
-- 不值得抄：Hetrix 12 节点全球探测（v1.0 1 个 Probe，v1.1 加第 2 个，2 中 1 失败 + 重试 3 次才告警）、全量 RBL（只查 3-5 个主流：Spamhaus Zen、Barracuda、SORBS、UCEPROTECT L1、SpamCop）、20+ 通知渠道、短信/电话
+- 不做：12 节点全球探测（v1.0 1 个 Probe，v1.1 加第 2 个，2 中 1 失败 + 重试 3 次才告警）、全量 RBL（只查 3-5 个主流：Spamhaus Zen、Barracuda、SORBS、UCEPROTECT L1、SpamCop）、20+ 通知渠道、短信/电话
 
 ## 数据库切换阈值（ChatGPT 给的，偏保守）
 - SQLite 够：50 台以下、1 年 10-20GB、并发查询 <10
