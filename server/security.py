@@ -1,9 +1,19 @@
 """Per-host tokens. Plaintext is returned once at registration / first report;
 only SHA-256 hashes are stored. A leak affects one host only."""
 import hashlib
+import os
 import secrets
 
 _PBKDF2_ITERATIONS = 210_000
+
+
+def public_centre_url() -> str:
+    """Centre's own public address, for install commands.
+
+    Set by the deployer via ARGUS_PUBLIC_URL; local default is
+    http://127.0.0.1:7000. No domain is hard-coded anywhere: every
+    deployment copies its own address from its own backend."""
+    return os.environ.get("ARGUS_PUBLIC_URL", "").strip().rstrip("/") or "http://127.0.0.1:7000"
 
 
 def new_agent_id() -> str:
@@ -44,7 +54,8 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 def install_command(agent_id: str, token: str) -> str:
-    # Placeholder centre address; real deployment replaces the host.
-    base = "https://argus.example.com/install.sh"
-    return (f"curl -fsSL {base} | sudo bash -s -- "
-            f"--agent-id {agent_id} --token {token}")
+    # Centre address comes from the deployer's ARGUS_PUBLIC_URL, never
+    # hard-coded, so each deployment's command carries its own address.
+    base = public_centre_url()
+    return (f"curl -fsSL {base}/install.sh | sudo bash -s -- "
+            f"--centre {base} {agent_id} {token}")

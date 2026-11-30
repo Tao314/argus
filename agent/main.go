@@ -1,0 +1,298 @@
+// Argus Agent: Go single binary (CGO_ENABLED=0).
+// Samples locally every 5s (default), reports one batch per minute (default)
+// to the centre. Centre URL is NEVER hard-coded: it comes from the config
+// file written by install.sh / install.ps1, or -centre flag, or the
+// ARGUS_CENTRE_URL environment variable. No default domain exists.
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var version = "0.1.0" // set with -ldflags "-X main.version=x.y.z" at release time
+
+// Config is written by the installer; the agent only reads it.
+type Config struct {
+	CentreURL         string `json:"centre_url"`
+	AgentID           string `json:"agent_id"`
+	Token             string `json:"token"`
+	SampleIntervalSec int    `json:"sample_interval_sec"`
+	ReportIntervalSec int    `json:"report_interval_sec"`
+	SpoolDir          string `json:"spool_dir"`
+	StateFile         string `json:"state_file"`
+}
+
+type State struct {
+	RestartCount  int       `json:"restart_count"`
+	LastReportAt  time.Time `json:"last_report_at"`
+	LastReportOK  bool      `json:"last_report_ok"`
+	LastReportErr string    `json:"last_report_err,omitempty"`
+	FailedModules []string  `json:"failed_modules,omitempty"`
+}
+
+func defaultConfig() Config {
+	return Config{
+		CentreURL:         "",
+		SampleIntervalSec: 5,
+		ReportIntervalSec: 60,
+		SpoolDir:          "/var/lib/argus-agent/spool",
+		StateFile:         "/var/lib/argus-agent/state.json",
+	}
+}
+
+func loadConfig(path string) (Config, error) {
+	cfg := defaultConfig()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return cfg, nil
+		}
+		return cfg, err
+	}
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		return cfg, err
+	}
+	return cfg, nil
+}
+
+// saveToken persists a newly issued persistent agent token atomically.
+// The bootstrap token is one-time; the centre returns the persistent one
+// in the first report response.
+func saveToken(path, token string) error {
+	cfg, err := loadConfig(path)
+	if err != nil {
+		return err
+	}
+	cfg.Token = token
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func loadState(path string) State {
+	var st State
+	data, err := os.ReadFile(path)
+	if err == nil {
+		_ = json.Unmarshal(data, &st)
+	}
+	return st
+}
+
+func saveState(path string, st State) {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return
+	}
+	_ = os.MkdirAll(filepath.Dir(path), 0755)
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
+}
+
+func newBatchID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return fmt.Sprintf("b_%d_%s", time.Now().Unix(), hex.EncodeToString(b))
+}
+
+// reportBatch mirrors server/schemas.py ReportBatch.
+type reportBatch struct {
+	BatchID       string          `json:"batch_id"`
+	AgentVersion  string          `json:"agent_version"`
+	RestartCount  int             `json:"restart_count"`
+	SpoolBacklog  int             `json:"spool_backlog"`
+	Points        []metricSample  `json:"points"`
+	Processes     []processSample `json:"processes"`
+	FailedModules []string        `json:"failed_modules,omitempty"`
+}
+
+type reportResponse struct {
+	Accepted       bool   `json:"accepted"`
+	Duplicate      bool   `json:"duplicate"`
+	PointsStored   int    `json:"points_stored"`
+	AgentToken     string `json:"agent_token"`
+	DesiredVersion string `json:"desired_version"`
+}
+
+func sendBatch(cfg Config, batch reportBatch) (*reportResponse, error) {
+	data, err := json.Marshal(batch)
+	if err != nil {
+		return nil, err
+	}
+	url := strings.TrimRight(cfg.CentreURL, "/") + "/api/hosts/" + cfg.AgentID + "/report"
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(data))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Agent-Token", cfg.Token)
+	client := &http.Client{Timeout: 30 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("centre returned HTTP %d", resp.StatusCode)
+	}
+	var out reportResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func main() {
+	configPath := flag.String("config", "/etc/argus-agent/config.json", "agent config file")
+	centreFlag := flag.String("centre", "", "centre URL (overrides config/env)")
+	agentIDFlag := flag.String("agent-id", "", "agent id (overrides config)")
+	tokenFlag := flag.String("token", "", "bootstrap or agent token (overrides config)")
+	once := flag.Bool("once", false, "collect one batch and report once, then exit")
+	showVersion := flag.Bool("version", false, "print version and exit")
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println("argus-agent", version)
+		return
+	}
+
+	cfg, err := loadConfig(*configPath)
+	if err != nil {
+		log.Fatalf("load config: %v", err)
+	}
+	// Precedence: flag > environment > config file. No hard-coded default.
+	if *centreFlag != "" {
+		cfg.CentreURL = *centreFlag
+	} else if v := os.Getenv("ARGUS_CENTRE_URL"); v != "" {
+		cfg.CentreURL = v
+	}
+	if *agentIDFlag != "" {
+		cfg.AgentID = *agentIDFlag
+	}
+	if *tokenFlag != "" {
+		cfg.Token = *tokenFlag
+	}
+	if cfg.CentreURL == "" || cfg.AgentID == "" || cfg.Token == "" {
+		log.Fatal("centre_url, agent_id and token are all required: " +
+			"set them in the config file, with -centre/-agent-id/-token, " +
+			"or ARGUS_CENTRE_URL; no default centre exists")
+	}
+	if cfg.SampleIntervalSec <= 0 {
+		cfg.SampleIntervalSec = 5
+	}
+	if cfg.ReportIntervalSec <= 0 {
+		cfg.ReportIntervalSec = 60
+	}
+
+	state := loadState(cfg.StateFile)
+	state.RestartCount++
+	saveState(cfg.StateFile, state)
+
+	spool, err := openSpool(cfg.SpoolDir)
+	if err != nil {
+		log.Fatalf("open spool: %v", err)
+	}
+	spool.prune(2 * time.Hour)
+
+	collector := newCollector()
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+
+	sampleTick := time.NewTicker(time.Duration(cfg.SampleIntervalSec) * time.Second)
+	reportTick := time.NewTicker(time.Duration(cfg.ReportIntervalSec) * time.Second)
+	defer sampleTick.Stop()
+	defer reportTick.Stop()
+
+	var points []metricSample
+	var failed []string
+	var lastProcesses []processSample
+
+	flush := func() {
+		if len(points) == 0 {
+			return
+		}
+		batch := reportBatch{
+			BatchID:       newBatchID(),
+			AgentVersion:  version,
+			RestartCount:  state.RestartCount,
+			SpoolBacklog:  spool.count(),
+			Points:        points,
+			Processes:     lastProcesses,
+			FailedModules: failed,
+		}
+		// Retry spooled batches first (oldest first, idempotent by batch_id).
+		for _, old := range spool.list() {
+			if _, err := sendBatch(cfg, old); err != nil {
+				log.Printf("spool retry failed: %v", err)
+				break
+			}
+			spool.remove(old.BatchID)
+		}
+		resp, err := sendBatch(cfg, batch)
+		if err != nil {
+			log.Printf("report failed, spooling batch %s: %v", batch.BatchID, err)
+			_ = spool.save(batch)
+			state.LastReportOK = false
+			state.LastReportErr = err.Error()
+		} else {
+			if resp.AgentToken != "" {
+				cfg.Token = resp.AgentToken
+				if err := saveToken(*configPath, resp.AgentToken); err != nil {
+					log.Printf("save issued token: %v", err)
+				}
+			}
+			state.LastReportAt = time.Now().UTC()
+			state.LastReportOK = true
+			state.LastReportErr = ""
+			log.Printf("reported batch %s: %d points stored", batch.BatchID, resp.PointsStored)
+		}
+		state.FailedModules = failed
+		saveState(cfg.StateFile, state)
+		points = nil
+	}
+
+	// Warm-up sample so CPU percentages have a baseline.
+	sample, f, procs := collector.sample()
+	points = append(points, sample)
+	failed = f
+	lastProcesses = procs
+
+	for {
+		select {
+		case <-sig:
+			log.Println("shutting down")
+			return
+		case <-sampleTick.C:
+			sample, f, procs := collector.sample()
+			points = append(points, sample)
+			failed = f
+			lastProcesses = procs
+		case <-reportTick.C:
+			flush()
+			if *once {
+				return
+			}
+		}
+	}
+}
