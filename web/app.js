@@ -448,14 +448,9 @@
     $("#stat-normal").textContent = counts.Normal;
     $("#stat-warning").textContent = counts.Warning;
     // Fourth stat card is "abnormal" (Critical + Offline), so the four
-    // cards always add up to the total. Design mockup: the label row
-    // carries the count too ("10 台总机器"), the big number below
-    // repeats it, and there is no sub-row.
+    // cards always add up to the total. The label row carries only the
+    // icon + text (no count — the big number below is the count).
     $("#stat-abnormal").textContent = counts.Critical + counts.Offline;
-    $("#stat-total-lbl").textContent = hosts.length;
-    $("#stat-normal-lbl").textContent = counts.Normal;
-    $("#stat-warning-lbl").textContent = counts.Warning;
-    $("#stat-abnormal-lbl").textContent = counts.Critical + counts.Offline;
     var oh = $("#overview-hint"), dh = $("#deleted-hint");
     if (oh) oh.style.display = deletedView ? "none" : "";
     if (dh) dh.style.display = deletedView ? "" : "none";

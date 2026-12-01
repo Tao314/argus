@@ -26,7 +26,7 @@
       overview_title: "总览",
       add_server: "添加服务器",
       refresh: "刷新",
-      total_hosts: "台总机器",
+      total_hosts: "总机器",
       stat_abnormal: "异常",
       servers: "服务器",
       th_status: "状态",
