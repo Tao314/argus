@@ -1,5 +1,6 @@
 """History endpoint: range filtering, 120 s buckets (<=500 points),
-stats from raw points, Server Info fields from host_info."""
+no stats (removed 2026-12-01: the frontend never read them),
+composite indexes, 60 s response cache, Server Info fields."""
 import os
 import tempfile
 from datetime import datetime, timedelta, timezone
@@ -77,17 +78,13 @@ def test_history_range_filter_and_stats():
     d3 = h3.json()
     assert d3["range"] == "3h"
     assert len(d3["points"]) == 16  # no bucketing needed at this size
-    st = d3["stats"]["cpu_pct"]
-    assert st["current"] == 25.0  # last point in range
-    assert st["max"] == 25.0
-    assert abs(st["avg"] - 17.5) < 1e-9  # mean of 10..25
+    # No stats anymore: the frontend never read them (removed 2026-12-01).
+    assert "stats" not in d3
     # 1h range: only the last 6 points (within the last hour).
     h1 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=1h", headers=_auth())
     d1 = h1.json()
     assert len(d1["points"]) == 6
-    assert d1["stats"]["cpu_pct"]["current"] == 25.0
-    assert d1["stats"]["cpu_pct"]["max"] == 25.0
-    assert abs(d1["stats"]["cpu_pct"]["avg"] - 22.5) < 1e-9  # mean of 20..25
+    assert "stats" not in d1
     # Mounts come from the latest batch: one row per mount, even though
     # the batch stores one DiskPoint per sample.
     assert d3["mounts"] and d3["mounts"][0]["mount"] == "/"
@@ -119,9 +116,6 @@ def test_history_two_minute_buckets():
     ts = [datetime.fromisoformat(p["ts"].replace("Z", "+00:00")) for p in d["points"]]
     diffs = [(ts[i + 1] - ts[i]).total_seconds() for i in range(len(ts) - 1)]
     assert diffs[1:] and all(111 <= x <= 129 for x in diffs[1:])
-    # Stats still come from the raw points, not the buckets.
-    assert d["stats"]["cpu_pct"]["max"] == 139.0  # 20 + 119
-    assert d["stats"]["cpu_pct"]["current"] == 139.0
     # Long range: bucket widens past 120 s so points stay <= 500.
     d24 = client.get(f"/api/hosts/{reg['agent_id']}/history?range=24h", headers=_auth()).json()
     assert d24["bucket_sec"] == 173  # ceil(86400 / 500)
@@ -134,7 +128,7 @@ def test_history_errors_and_empty():
     assert client.get("/api/hosts/agt_nope/history", headers=_auth()).status_code == 404
     d = client.get(f"/api/hosts/{reg['agent_id']}/history", headers=_auth()).json()
     assert d["points"] == []
-    assert d["stats"]["cpu_pct"] == {"current": None, "avg": None, "max": None}
+    assert "stats" not in d
     assert d["mounts"] == []
 
 
@@ -154,9 +148,8 @@ def test_history_disk_mounts_per_mount():
     assert {m["mount"] for m in d["disk_mounts"]} == {"/", "/data"}
     root = [m for m in d["disk_mounts"] if m["mount"] == "/"][0]
     assert len(root["points"]) == 8
-    assert root["stats"]["current"] == 37.0
-    assert root["stats"]["max"] == 37.0
-    assert abs(root["stats"]["avg"] - 33.5) < 1e-9
+    assert "stats" not in root
+    assert root["points"][-1]["pct"] == 37.0
 
 
 def test_host_info_and_ip_in_detail():
@@ -178,3 +171,104 @@ def test_host_info_and_ip_in_detail():
     assert d["host_info"]["swap_total_gb"] == 2.0
     # TestClient's peer address is recorded as the report IP.
     assert d["last_report_ip"]
+
+
+def _index_columns(table):
+    """{index_name: [columns]} for a table in the test DB."""
+    with engine.connect() as conn:
+        names = [r[1] for r in conn.exec_driver_sql(
+            f"PRAGMA index_list({table})")]
+        out = {}
+        for name in names:
+            out[name] = [r[2] for r in conn.exec_driver_sql(
+                f"PRAGMA index_info({name})")]
+        return out
+
+
+def test_history_composite_indexes():
+    idx = _index_columns("metric_points")
+    assert idx.get("ix_metric_points_tenant_host_ts") == [
+        "tenant_id", "host_id", "ts"]
+    assert idx.get("ix_metric_points_tenant_host_batch_ts") == [
+        "tenant_id", "host_id", "batch_id", "ts"]
+    idx = _index_columns("disk_points")
+    assert idx.get("ix_disk_points_tenant_host_ts") == [
+        "tenant_id", "host_id", "ts"]
+    assert idx.get("ix_disk_points_tenant_host_batch_ts") == [
+        "tenant_id", "host_id", "batch_id", "ts"]
+    idx = _index_columns("metric_batches")
+    assert idx.get("ix_metric_batches_tenant_host_received") == [
+        "tenant_id", "host_id", "received_at"]
+
+
+def test_history_cache_hit_and_refresh():
+    import server.app as appmod
+    reg = _register("vps-hist-cache")
+    token = reg["bootstrap_token"]
+    # 150 s spacing: every point lands in its own 120 s bucket, so
+    # the assertions do not depend on epoch-bucket alignment.
+    r = _report(reg["agent_id"], token, "c1",
+                _pts(NOW - timedelta(minutes=20), 150, 6, cpu0=10.0))
+    assert r.status_code == 200, r.text
+    if r.json().get("agent_token"):
+        token = r.json()["agent_token"]
+    url = f"/api/hosts/{reg['agent_id']}/history?range=3h"
+    d1 = client.get(url, headers=_auth()).json()
+    assert d1["points"] and d1["points"][-1]["cpu_pct"] == 15.0
+    # Second call: same batch, same payload (served from the cache).
+    assert len(appmod._history_cache) >= 1
+    d2 = client.get(url, headers=_auth()).json()
+    assert d2["points"] == d1["points"]
+    # A new batch changes the cache key: the fresh points show up.
+    r = _report(reg["agent_id"], token, "c2",
+                _pts(NOW - timedelta(minutes=3), 150, 2, cpu0=99.0))
+    assert r.status_code == 200, r.text
+    d3 = client.get(url, headers=_auth()).json()
+    assert d3["points"][-1]["cpu_pct"] == 100.0
+
+
+def test_lifespan_adds_history_indexes_to_old_db():
+    """Deployed DBs predate the composite indexes: create_all does
+    not add indexes to existing tables, so the lifespan migration
+    must add them with CREATE INDEX IF NOT EXISTS."""
+    import sqlite3
+    import server.app as appmod
+    from sqlalchemy import create_engine as _create_engine
+    path = tempfile.NamedTemporaryFile(suffix=".db", delete=False).name
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE hosts (id INTEGER PRIMARY KEY,"
+                " tenant_id VARCHAR(64), agent_id VARCHAR(64))")
+    con.execute("CREATE TABLE metric_points (id INTEGER PRIMARY KEY,"
+                " tenant_id VARCHAR(64), host_id INTEGER,"
+                " batch_id VARCHAR(64), ts DATETIME, cpu_pct FLOAT)")
+    con.execute("CREATE TABLE disk_points (id INTEGER PRIMARY KEY,"
+                " tenant_id VARCHAR(64), host_id INTEGER,"
+                " batch_id VARCHAR(64), ts DATETIME, mount VARCHAR(128),"
+                " pct FLOAT, used_gb FLOAT, total_gb FLOAT)")
+    con.execute("CREATE TABLE metric_batches (id INTEGER PRIMARY KEY,"
+                " tenant_id VARCHAR(64), host_id INTEGER,"
+                " batch_id VARCHAR(64), point_count INTEGER,"
+                " received_at DATETIME)")
+    con.commit()
+    con.close()
+    old_engine = appmod.engine
+    try:
+        appmod.engine = _create_engine(f"sqlite:///{path}")
+        appmod._ensure_host_lifecycle_columns()
+    finally:
+        appmod.engine = old_engine
+    con = sqlite3.connect(path)
+    names = [r[1] for r in con.execute("PRAGMA index_list(metric_points)")]
+    assert "ix_metric_points_tenant_host_ts" in names
+    assert "ix_metric_points_tenant_host_batch_ts" in names
+    names = [r[1] for r in con.execute("PRAGMA index_list(disk_points)")]
+    assert "ix_disk_points_tenant_host_ts" in names
+    assert "ix_disk_points_tenant_host_batch_ts" in names
+    names = [r[1] for r in con.execute("PRAGMA index_list(metric_batches)")]
+    assert "ix_metric_batches_tenant_host_received" in names
+    # Idempotent: a second run must not fail.
+    try:
+        appmod.engine = _create_engine(f"sqlite:///{path}")
+        appmod._ensure_host_lifecycle_columns()
+    finally:
+        appmod.engine = old_engine

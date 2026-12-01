@@ -2,7 +2,8 @@
 v1.0 single-tenant experience: tenant_id defaults to 'default'."""
 from datetime import datetime, timezone
 from sqlalchemy import (
-    Boolean, DateTime, Float, ForeignKey, Integer, String, UniqueConstraint,
+    Boolean, DateTime, Float, ForeignKey, Index, Integer, String,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -62,7 +63,9 @@ class Host(Base):
 class MetricBatch(Base):
     """One report batch. (tenant_id, host_id, batch_id) unique = idempotency."""
     __tablename__ = "metric_batches"
-    __table_args__ = (UniqueConstraint("tenant_id", "host_id", "batch_id"),)
+    __table_args__ = (UniqueConstraint("tenant_id", "host_id", "batch_id"),
+                      Index("ix_metric_batches_tenant_host_received",
+                            "tenant_id", "host_id", "received_at"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
     host_id: Mapped[int] = mapped_column(Integer, ForeignKey("hosts.id"), index=True)
@@ -74,6 +77,10 @@ class MetricBatch(Base):
 class MetricPoint(Base):
     """One raw sample point. Raw points are always stored; p95 is computed server-side."""
     __tablename__ = "metric_points"
+    __table_args__ = (Index("ix_metric_points_tenant_host_ts",
+                            "tenant_id", "host_id", "ts"),
+                      Index("ix_metric_points_tenant_host_batch_ts",
+                            "tenant_id", "host_id", "batch_id", "ts"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
     host_id: Mapped[int] = mapped_column(Integer, ForeignKey("hosts.id"), index=True)
@@ -107,6 +114,10 @@ class MetricPoint(Base):
 class DiskPoint(Base):
     """Per-mount capacity of one sample. Excludes tmpfs / virtual mounts at Agent side."""
     __tablename__ = "disk_points"
+    __table_args__ = (Index("ix_disk_points_tenant_host_ts",
+                            "tenant_id", "host_id", "ts"),
+                      Index("ix_disk_points_tenant_host_batch_ts",
+                            "tenant_id", "host_id", "batch_id", "ts"),)
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     tenant_id: Mapped[str] = mapped_column(String(64), index=True)
     host_id: Mapped[int] = mapped_column(Integer, ForeignKey("hosts.id"), index=True)

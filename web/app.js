@@ -37,10 +37,13 @@
  *    points:[{ts,cpu_pct,cpu_user_pct,cpu_system_pct,steal_pct,iowait_pct,
  *    mem_pct,mem_used_gb,swap_pct,load1,load5,load15,net_rx_mbps,
  *    net_tx_mbps,disk_pct,disk_read_mbps,disk_write_mbps,ping_ms,
- *    ping_loss_pct}], stats:{metric:{current,avg,max}},
+ *    ping_loss_pct}],
  *    mounts:[{mount,pct,used_gb,total_gb}],
- *    disk_mounts:[{mount,points:[{ts,pct}],stats:{current,avg,max}}]}
- *    Bucketed averages (<=500 points), stats from raw points in range.
+ *    disk_mounts:[{mount,points:[{ts,pct}]}]}
+ *    Bucketed averages (<=500 points). No stats: the stats table
+ *    under the charts was removed 2026-11-30 and the backend stopped
+ *    computing them 2026-12-01. History responses are cached
+ *    server-side for 60 s per (host, range, latest batch).
  *    The detail page draws these static history curves; it never runs
  *    the 1 s interpolation — that lives only on the overview cards.
  *  POST /api/hosts            -> {agent_id,name,bootstrap_token,install_command}
@@ -93,6 +96,15 @@
   var showDeleted = false;
   var expandedHosts = {}; // agent_id -> true while its extra layer is open
   var detailTab = "all"; // all/cpu/ram/net/disk/misc; one shared range for all tabs (see detailRangeValue)
+  // History cache: agent_id + ":" + range -> {batch_id, hist}. A
+  // range already fetched re-renders instantly; a new batch (the
+  // poll sees a different batch_id in /api/hosts) refetches. The
+  // cache is small and in-memory only: switching hosts or reloading
+  // the page starts fresh. detailData/detailRow are the last full
+  // loadDetail result, so a range/tab click needs only the history
+  // request instead of all three.
+  var detailHistCache = {};
+  var detailData = null, detailRow = null;
 
   function $(s, r) { return (r || document).querySelector(s); }
   function $all(s, r) { return Array.prototype.slice.call((r || document).querySelectorAll(s)); }
@@ -1082,9 +1094,8 @@
   }
   // One chart card: title + chart + legend only. The Current/Average/
   // Max stats table was removed 2026-11-30 (Tristan: keep only the
-  // legend); the backend still computes stats, the frontend just does
-  // not render them. No data at all in this range -> title + light
-  // empty state, never a fake curve.
+  // legend); the backend stopped computing stats 2026-12-01. No data
+  // at all in this range -> title + light empty state, never a fake curve.
   function chartCard(title, hist, lines, fmtVal, opts) {
     opts = opts || {};
     var live = linesWithData(hist, lines);
@@ -1368,19 +1379,65 @@
     return grid ? grid.querySelector('.host-card[data-id="' + agentId + '"]') : null;
   }
   /* ---------- detail ---------- */
+  // Full detail load (entering the page, and the 10 s poll): detail
+  // + overview rows first, then history only when the cached range
+  // is missing or a new batch arrived. The poll used to re-fetch
+  // history every 10 s even when nothing changed.
   function loadDetail() {
     var id = currentDetailId;
     var range = detailRange();
-    Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts"),
-                 api("/api/hosts/" + encodeURIComponent(id) + "/history?range=" + range)])
+    Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts")])
       .then(function (res) {
         applyPollInterval(res[1].sample_interval_sec, loadDetail);
-        updateDetail(res[0], (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0], res[2]);
+        var row = (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0];
+        detailData = res[0]; detailRow = row;
+        var cached = detailHistCache[id + ":" + range];
+        if (cached && row && cached.batch_id === row.batch_id) {
+          updateDetail(res[0], row, cached.hist);
+          return;
+        }
+        return api("/api/hosts/" + encodeURIComponent(id) + "/history?range=" + range)
+          .then(function (hist) {
+            detailHistCache[id + ":" + range] = { batch_id: row ? row.batch_id : "", hist: hist };
+            if (Object.keys(detailHistCache).length > 24) detailHistCache = {};
+            updateDetail(res[0], row, hist);
+          });
       }).catch(function (e) {
         if (e.status === 401) { logout(); return; }
         if (e.status === 404) { go("#/overview"); return; }
         var c = $("#detail-body");
         if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
+      });
+  }
+  // Range/tab click: only the history request. A cached range
+  // re-renders at once; otherwise the old charts stay on screen
+  // with a small loading cue on the clicked button, and the new
+  // charts replace them when the data arrives — the page is never
+  // blanked while waiting.
+  function loadHistoryOnly() {
+    var id = currentDetailId;
+    var range = detailRange();
+    var cached = detailHistCache[id + ":" + range];
+    if (cached && detailData && detailRow && cached.batch_id === detailRow.batch_id) {
+      updateDetail(detailData, detailRow, cached.hist);
+      return;
+    }
+    if (!detailData) { loadDetail(); return; }
+    var btn = document.querySelector('#detail-range button[data-range="' + range + '"]');
+    if (btn) { btn.disabled = true; btn.textContent = range + " …"; }
+    var rangeAtFetch = range;
+    api("/api/hosts/" + encodeURIComponent(id) + "/history?range=" + range)
+      .then(function (hist) {
+        detailHistCache[id + ":" + rangeAtFetch] = { batch_id: detailRow ? detailRow.batch_id : "", hist: hist };
+        if (Object.keys(detailHistCache).length > 24) detailHistCache = {};
+        // A later click may already have moved on: still cache, but
+        // only render when this response matches the current range.
+        if (detailRange() === rangeAtFetch) updateDetail(detailData, detailRow, hist);
+      }).catch(function (e) {
+        if (e.status === 401) { logout(); return; }
+        if (e.status === 404) { go("#/overview"); return; }
+        if (btn) { btn.disabled = false; btn.textContent = rangeAtFetch; }
+        toast(e.message);
       });
   }
   // Top-process rows from the latest batch snapshot, rendered once per
@@ -1464,14 +1521,14 @@
       b.addEventListener("click", function () {
         detailTab = b.getAttribute("data-tab");
         detailSig = ""; // rebuild with the same shared range
-        loadDetail();
+        loadHistoryOnly();
       });
     });
     $all("#detail-range button").forEach(function (b) {
       b.addEventListener("click", function () {
         detailRangeValue = b.getAttribute("data-range");
         detailSig = "";
-        loadDetail();
+        loadHistoryOnly();
       });
     });
     var head = $("#si-head");

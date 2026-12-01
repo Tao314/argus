@@ -1,5 +1,8 @@
 """Argus centre: FastAPI + SQLite. All queries filter tenant_id (default)."""
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -172,6 +175,24 @@ def _ensure_host_lifecycle_columns():
         ):
             if col not in existing_mp:
                 conn.execute(text(ddl))
+        # Composite indexes for the history hot path (2026-12-01: detail
+        # range switching was seconds slow on month-scale data without
+        # them). create_all only creates indexes for new tables, so
+        # deployed databases need these explicitly; IF NOT EXISTS
+        # keeps the startup idempotent.
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS ix_metric_points_tenant_host_ts"
+            " ON metric_points (tenant_id, host_id, ts)",
+            "CREATE INDEX IF NOT EXISTS ix_disk_points_tenant_host_ts"
+            " ON disk_points (tenant_id, host_id, ts)",
+            "CREATE INDEX IF NOT EXISTS ix_metric_batches_tenant_host_received"
+            " ON metric_batches (tenant_id, host_id, received_at)",
+            "CREATE INDEX IF NOT EXISTS ix_metric_points_tenant_host_batch_ts"
+            " ON metric_points (tenant_id, host_id, batch_id, ts)",
+            "CREATE INDEX IF NOT EXISTS ix_disk_points_tenant_host_batch_ts"
+            " ON disk_points (tenant_id, host_id, batch_id, ts)",
+        ):
+            conn.execute(text(ddl))
 
 
 app = FastAPI(title="Argus", version=APP_VERSION, lifespan=_lifespan)
@@ -868,7 +889,7 @@ HISTORY_RANGES = {
     "3y": 3 * 365 * 86400, "6y": 6 * 365 * 86400,
 }
 MAX_HISTORY_POINTS = 500
-# Every metric the history endpoint serves, in series and in stats.
+# Every metric the history endpoint serves, in series.
 HISTORY_METRICS = (
     "cpu_pct", "cpu_user_pct", "cpu_system_pct", "steal_pct", "iowait_pct",
     "mem_pct", "mem_used_gb", "swap_pct",
@@ -877,6 +898,68 @@ HISTORY_METRICS = (
     "disk_pct", "disk_read_mbps", "disk_write_mbps",
     "ping_ms", "ping_loss_pct",
 )
+
+
+# History payload cache: keyed by (tenant, host_id, range, latest
+# batch_id). New data arrives at most once per report interval
+# (default 120 s), so a 60 s TTL can never serve a batch the
+# frontend hasn't already seen; the batch_id in the key means a new
+# batch can never be shadowed by an older cached payload. Bounded
+# to 512 entries (FIFO eviction); guarded by a lock because the sync
+# endpoints run on a thread pool. Only the range-independent payload
+# (points / mounts / disk_mounts / bucket_sec) is cached; from/to
+# are stamped fresh on every response.
+_history_cache: dict = {}
+_history_cache_lock = threading.Lock()
+_HISTORY_CACHE_TTL_SEC = 60
+_HISTORY_CACHE_MAX = 512
+
+
+def _latest_batch_id(db: Session, tenant: str, host_id: int):
+    """Latest received batch id (or None); one indexed lookup."""
+    batch = db.execute(
+        select(MetricBatch).where(MetricBatch.tenant_id == tenant,
+                                  MetricBatch.host_id == host_id)
+        .order_by(MetricBatch.received_at.desc(), MetricBatch.id.desc())
+        .limit(1)
+    ).scalar_one_or_none()
+    return batch.batch_id if batch is not None else None
+
+
+# The two history bucket scans (main series + per-mount disk) are
+# independent full-range aggregations; on month-scale data each is
+# ~0.8 s, so they run concurrently in two threads, each on its own
+# connection (SQLite releases the GIL while stepping, and two
+# readers never block each other). The mounts lookup is sub-ms
+# with the batch index, so it stays on the request session.
+_history_executor = ThreadPoolExecutor(max_workers=2,
+                                       thread_name_prefix="argus-hist")
+
+
+def _history_bucket_main(bucket_sec, tenant, host_id, start):
+    from sqlalchemy import text
+    cols = ", ".join(f"AVG({m}) AS {m}" for m in HISTORY_METRICS)
+    with engine.connect() as conn:
+        return conn.execute(text(
+            "SELECT CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
+            " MIN(ts) AS ts, " + cols +
+            " FROM metric_points WHERE tenant_id = :tenant AND host_id = :host"
+            " AND ts >= :start GROUP BY b ORDER BY b ASC"
+        ), {"bucket": bucket_sec, "tenant": tenant, "host": host_id,
+            "start": start}).mappings().all()
+
+
+def _history_bucket_disk(bucket_sec, tenant, host_id, start):
+    from sqlalchemy import text
+    with engine.connect() as conn:
+        return conn.execute(text(
+            "SELECT mount,"
+            " CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
+            " MIN(ts) AS ts, AVG(pct) AS pct"
+            " FROM disk_points WHERE tenant_id = :tenant AND host_id = :host"
+            " AND ts >= :start GROUP BY mount, b ORDER BY mount, b ASC"
+        ), {"bucket": bucket_sec, "tenant": tenant, "host": host_id,
+            "start": start}).mappings().all()
 
 
 @app.get("/api/hosts/{agent_id}/history")
@@ -889,12 +972,12 @@ def host_history(agent_id: str, range: str = "3h",
     One bucket per time slice (bucketed averages, never invented points);
     buckets are 120 s wide (one point per 2 min, Hetrix-like), and for
     very long ranges the bucket widens to range/500 so the point count
-    stays capped at ~500 and a 6y range stays drawable. Stats
-    (current/avg/max) are computed from the raw points in range, not
-    from the buckets. Buckets with no data simply do not appear, so
-    the frontend leaves a gap instead of bridging a missing stretch."""
+    stays capped at ~500 and a 6y range stays drawable. Buckets with
+    no data simply do not appear, so the frontend leaves a gap instead
+    of bridging a missing stretch. No stats are computed here: the
+    stats table under the charts was removed 2026-11-30 and nothing
+    reads them, so the raw-point aggregates were pure waste."""
     import math
-    from sqlalchemy import func, text
     tenant = _tenant(x_tenant_id)
     host = _get_host(db, tenant, agent_id)
     if host.deleted:
@@ -905,44 +988,25 @@ def host_history(agent_id: str, range: str = "3h",
     now = datetime.now(timezone.utc)
     start = now - timedelta(seconds=range_sec)
     bucket_sec = max(120, math.ceil(range_sec / MAX_HISTORY_POINTS))
-    cols = ", ".join(f"AVG({m}) AS {m}" for m in HISTORY_METRICS)
-    rows = db.execute(text(
-        "SELECT CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
-        " MIN(ts) AS ts, " + cols +
-        " FROM metric_points WHERE tenant_id = :tenant AND host_id = :host"
-        " AND ts >= :start GROUP BY b ORDER BY b ASC"
-    ), {"bucket": bucket_sec, "tenant": tenant, "host": host.id,
-        "start": start}).mappings().all()
+    latest_batch_id = _latest_batch_id(db, tenant, host.id)
+    cache_key = (tenant, host.id, range, latest_batch_id)
+    with _history_cache_lock:
+        entry = _history_cache.get(cache_key)
+        if entry is not None and time.monotonic() - entry[0] < _HISTORY_CACHE_TTL_SEC:
+            payload = entry[1]
+            return {"agent_id": host.agent_id, "range": range,
+                    "from": start.isoformat(), "to": now.isoformat(),
+                    "bucket_sec": payload["bucket_sec"],
+                    "points": payload["points"], "mounts": payload["mounts"],
+                    "disk_mounts": payload["disk_mounts"]}
+    fut_main = _history_executor.submit(
+        _history_bucket_main, bucket_sec, tenant, host.id, start)
+    fut_disk = _history_executor.submit(
+        _history_bucket_disk, bucket_sec, tenant, host.id, start)
+    rows = fut_main.result()
+    dm_rows = fut_disk.result()
     points = [{"ts": (r["ts"] + "Z" if isinstance(r["ts"], str) and not r["ts"].endswith("Z") else r["ts"]),
                **{m: r[m] for m in HISTORY_METRICS}} for r in rows]
-    # Stats from the raw points in range (avg/max), current = last
-    # non-null value per metric (from the most recent points).
-    agg = db.execute(
-        select(*[func.avg(getattr(MetricPoint, m)).label(m + "_avg")
-                 for m in HISTORY_METRICS],
-               *[func.max(getattr(MetricPoint, m)).label(m + "_max")
-                 for m in HISTORY_METRICS])
-        .where(MetricPoint.tenant_id == tenant,
-               MetricPoint.host_id == host.id,
-               MetricPoint.ts >= start)
-    ).one()
-    recent = db.execute(
-        select(MetricPoint).where(MetricPoint.tenant_id == tenant,
-                                  MetricPoint.host_id == host.id,
-                                  MetricPoint.ts >= start)
-        .order_by(MetricPoint.ts.desc(), MetricPoint.id.desc()).limit(200)
-    ).scalars().all()
-    stats = {}
-    for m in HISTORY_METRICS:
-        current = None
-        for p in recent:
-            v = getattr(p, m)
-            if v is not None:
-                current = v
-                break
-        stats[m] = {"current": current,
-                    "avg": getattr(agg, m + "_avg"),
-                    "max": getattr(agg, m + "_max")}
     # Latest per-mount capacities (latest batch): one row per mount —
     # the batch stores one DiskPoint per sample, so take the newest
     # row of each mount, not all of them.
@@ -962,46 +1026,25 @@ def host_history(agent_id: str, range: str = "3h",
                                         "used_gb": d.used_gb, "total_gb": d.total_gb}
         mounts = sorted(seen_mounts.values(), key=lambda m: m["pct"], reverse=True)
     # Per-mount usage history (one chart per mount): same bucketing as
-    # the main series, stats from the raw DiskPoint rows in range.
+    # the main series.
     disk_mounts = []
-    dm_rows = db.execute(text(
-        "SELECT mount,"
-        " CAST((julianday(ts) - 2440587.5) * 86400 / :bucket AS INTEGER) AS b,"
-        " MIN(ts) AS ts, AVG(pct) AS pct"
-        " FROM disk_points WHERE tenant_id = :tenant AND host_id = :host"
-        " AND ts >= :start GROUP BY mount, b ORDER BY mount, b ASC"
-    ), {"bucket": bucket_sec, "tenant": tenant, "host": host.id,
-        "start": start}).mappings().all()
     by_mount: dict = {}
     for r in dm_rows:
         by_mount.setdefault(r["mount"], []).append({
             "ts": (r["ts"] + "Z" if isinstance(r["ts"], str) and not r["ts"].endswith("Z") else r["ts"]),
             "pct": r["pct"]})
     for mount, pts in by_mount.items():
-        agg_m = db.execute(
-            select(func.avg(DiskPoint.pct).label("avg"),
-                   func.max(DiskPoint.pct).label("max"))
-            .where(DiskPoint.tenant_id == tenant,
-                   DiskPoint.host_id == host.id,
-                   DiskPoint.mount == mount,
-                   DiskPoint.ts >= start)
-        ).one()
-        last_m = db.execute(
-            select(DiskPoint).where(DiskPoint.tenant_id == tenant,
-                                    DiskPoint.host_id == host.id,
-                                    DiskPoint.mount == mount,
-                                    DiskPoint.ts >= start)
-            .order_by(DiskPoint.ts.desc(), DiskPoint.id.desc()).limit(1)
-        ).scalars().first()
-        disk_mounts.append({
-            "mount": mount, "points": pts,
-            "stats": {"current": last_m.pct if last_m else None,
-                      "avg": agg_m.avg, "max": agg_m.max},
-        })
+        disk_mounts.append({"mount": mount, "points": pts})
+    payload = {"bucket_sec": bucket_sec, "points": points,
+               "mounts": mounts, "disk_mounts": disk_mounts}
+    with _history_cache_lock:
+        if len(_history_cache) >= _HISTORY_CACHE_MAX:
+            _history_cache.pop(next(iter(_history_cache)))
+        _history_cache[cache_key] = (time.monotonic(), payload)
     return {"agent_id": host.agent_id, "range": range,
             "from": start.isoformat(), "to": now.isoformat(),
             "bucket_sec": bucket_sec, "points": points,
-            "stats": stats, "mounts": mounts, "disk_mounts": disk_mounts}
+            "mounts": mounts, "disk_mounts": disk_mounts}
 
 
 # --- 公开状态页：无需登录，只读基础指标 ---
