@@ -510,8 +510,7 @@
         '<div class="hc-metrics">' +
         metricBlock("cpu", h.cpu_pct, h.status, t("cpu")) +
         metricBlock("mem", h.mem_pct, h.status, t("memory")) +
-        metricBlock("disk", h.disk_pct, h.status, t("disk"),
-          h.disk_mount ? ' <span class="hm-mount" data-field="disk-mount">' + esc(h.disk_mount) + "</span>" : "") +
+        metricBlock("disk", h.disk_pct, h.status, t("disk")) +
         "</div>" +
         '<div class="hc-foot">' +
         '<span class="hf-item"><span data-field="net">' + esc(netText(h.net_rx_mbps, h.net_tx_mbps)) + "</span></span>" +
@@ -1343,7 +1342,6 @@
       var b = card.querySelector(".hc-head .badge");
       if (b) b.outerHTML = statusBadge(ls);
     }
-    setFieldAll(rows, "disk-mount", vals.disk_mount || "");
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
     ["load1", "load5", "load15"].forEach(function (k) {
