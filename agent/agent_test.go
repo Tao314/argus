@@ -230,3 +230,26 @@ func TestConfigLoadAndEnvOverride(t *testing.T) {
 		t.Fatalf("saveToken clobbered config: %+v", cfg)
 	}
 }
+
+func TestIsExcludedDiskMount(t *testing.T) {
+	// /snap 挂载常年 100%（Ubuntu snap 只读镜像），squashfs 同理；
+	// 真实磁盘不受影响。
+	cases := []struct {
+		mount, fstype string
+		excluded      bool
+	}{
+		{"/snap", "squashfs", true},
+		{"/snap/core20/1234", "squashfs", true},
+		{"/snap/snapd/999", "squashfs", true},
+		{"/other", "squashfs", true},
+		{"/", "ext4", false},
+		{"/data", "xfs", false},
+		{"/snapshot", "ext4", false},
+		{"C:\\", "NTFS", false},
+	}
+	for _, c := range cases {
+		if got := isExcludedDiskMount(c.mount, c.fstype); got != c.excluded {
+			t.Errorf("isExcludedDiskMount(%q, %q) = %v, want %v", c.mount, c.fstype, got, c.excluded)
+		}
+	}
+}

@@ -42,9 +42,18 @@ def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
     return "Normal"
 
 
+def is_excluded_disk_mount(mount) -> bool:
+    """Snap / squashfs 只读镜像挂载不算真实磁盘：Ubuntu 的 /snap
+    挂载常年 100%，参与“最满挂载点”会让磁盘恒显 100%。中心端按
+    挂载路径排除；Agent 端同时按 fstype 排除 squashfs（老 Agent
+    照常上报也能滤掉）。"""
+    return mount == "/snap" or (mount or "").startswith("/snap/")
+
+
 def worst_disk(disks):
     """Return (mount, pct, used_gb, total_gb) of the most dangerous mount."""
-    usable = [d for d in disks if d.get("pct") is not None]
+    usable = [d for d in disks if d.get("pct") is not None
+              and not is_excluded_disk_mount(d.get("mount"))]
     if not usable:
         return None
     worst = max(usable, key=lambda d: d["pct"])

@@ -131,7 +131,17 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable --now argus-agent.service
+    # enable --now 只在服务未运行时才启动；重装时服务已在跑，
+    # 旧进程会继续拿内存里的旧配置（旧凭证）上报，磁盘上的新
+    # 配置永远不生效——a-ph2 的旧进程就是这么 401 了一整天。
+    # 所以先 enable（保证开机自启），已在跑就 restart 换新进程，
+    # 没在跑才 start。
+    systemctl enable argus-agent.service
+    if systemctl is-active --quiet argus-agent.service; then
+        systemctl restart argus-agent.service
+    else
+        systemctl start argus-agent.service
+    fi
 else
     # 无 systemd（Alpine 容器、OpenWrt 等最小化系统）兜底：
     # 不写 $SYSTEMD_DIR、不调 systemctl；二进制与配置照常装，
@@ -139,12 +149,32 @@ else
     echo "提示：未检测到 systemd，走无 systemd 兜底安装。"
     START_SCRIPT="$INSTALL_DIR/argus-agent-start.sh"
     LOG_FILE="$DATA_DIR/argus-agent.log"
+    PID_FILE="$DATA_DIR/agent.pid"
     cat > "$START_SCRIPT" <<EOF
 #!/bin/sh
 # Argus Agent 启动脚本（无 systemd 的系统用；systemd 系统请用服务）。
+echo \$\$ > "$PID_FILE"
 exec $BIN -config $CONFIG_DIR/config.json
 EOF
     chmod +x "$START_SCRIPT"
+    # 重装：先停掉旧进程。nohup 起的旧进程不会自己退出；不杀它，
+    # 旧进程继续拿旧配置（旧凭证）上报，和新进程抢，旧的那边还
+    # 会一直 401 写 spool——和 systemd 分支是同一类 bug。凭
+    # /proc/<pid>/cmdline 确认真是本 Agent 再杀，防止 pidfile 陈旧
+    # （比如容器重启后 PID 被别的进程占了）误杀。
+    if [ -f "$PID_FILE" ]; then
+        OLD_PID="$(cat "$PID_FILE" 2>/dev/null || true)"
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null && \
+           grep -q "argus-agent" "/proc/$OLD_PID/cmdline" 2>/dev/null; then
+            echo "停止旧 Agent 进程（PID $OLD_PID）..."
+            kill "$OLD_PID" 2>/dev/null || true
+            for _ in 1 2 3 4 5 6 7 8 9 10; do
+                kill -0 "$OLD_PID" 2>/dev/null || break
+                sleep 1
+            done
+            kill -9 "$OLD_PID" 2>/dev/null || true
+        fi
+    fi
     nohup "$START_SCRIPT" >>"$LOG_FILE" 2>&1 &
     AGENT_PID=$!
     echo "Agent 已后台启动（PID $AGENT_PID），日志：$LOG_FILE。"

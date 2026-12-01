@@ -6,6 +6,7 @@ package main
 
 import (
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -44,6 +45,13 @@ type diskSample struct {
 	Pct     float64 `json:"pct"`
 	UsedGB  float64 `json:"used_gb"`
 	TotalGB float64 `json:"total_gb"`
+}
+
+// isExcludedDiskMount：snap / squashfs 只读镜像挂载不算真实磁盘。
+// Ubuntu 的 /snap 挂载常年 100%，参与“最满挂载点”会让磁盘恒显
+// 100%。中心端同时按挂载路径过滤，老 Agent 上报的也能滤掉。
+func isExcludedDiskMount(mount, fstype string) bool {
+	return mount == "/snap" || strings.HasPrefix(mount, "/snap/") || fstype == "squashfs"
 }
 
 type processSample struct {
@@ -160,6 +168,13 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 			return err
 		}
 		for _, p := range parts {
+			// Snap / squashfs 只读镜像挂载不算真实磁盘：Ubuntu 的
+			// /snap 挂载常年 100%，参与“最满挂载点”会让磁盘恒显
+			// 100%。中心端同时按挂载路径过滤（老 Agent 照常上报也
+			// 能滤掉）。
+			if isExcludedDiskMount(p.Mountpoint, p.Fstype) {
+				continue
+			}
 			u, err := disk.Usage(p.Mountpoint)
 			if err != nil || u.Total == 0 {
 				continue

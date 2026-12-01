@@ -198,10 +198,10 @@ a { color: var(--primary-text); }
 /* 三列指标：等分、标签在上、大数值、6px 进度条。 */
 .hc-metrics { display: flex; gap: 12px; padding: 12px; }
 .hc-metric { flex: 1 1 0; min-width: 0; }
-.hm-label { display: block; font-size: 12px; color: var(--muted); }
-.hm-value-row { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+.hm-label { display: block; font-size: 12px; color: var(--muted); text-align: center; }
+.hm-value-row { display: flex; align-items: baseline; gap: 4px; min-width: 0; justify-content: center; }
 .hm-value { flex-shrink: 0; font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; }
-.hm-mount { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-mount { flex: 0 1 auto; min-width: 0; font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hc-metric .bar { height: 6px; margin-top: 6px; }
 .hc-metric .bar > i { border-radius: 6px; }
 /* 底部信息行：可换行，单项不换行；手机端运行时间另起一行。 */

@@ -1,7 +1,7 @@
 """T1: pure status / summary logic."""
 from datetime import datetime, timedelta, timezone
 
-from server.status import compute_status, p95, summarize, worst_disk
+from server.status import compute_status, is_excluded_disk_mount, p95, summarize, worst_disk
 
 NOW = datetime(2026, 11, 30, 13, 0, tzinfo=timezone.utc)
 
@@ -48,6 +48,22 @@ def test_worst_disk_never_average():
     worst = worst_disk([{"mount": "/", "pct": 52.0}, {"mount": "/data", "pct": 96.0}])
     assert worst[0] == "/data" and worst[1] == 96.0
     assert worst_disk([]) is None
+
+
+def test_worst_disk_excludes_snap_and_squashfs_mounts():
+    # /snap 挂载常年 100%（Ubuntu snap 只读镜像），不参与最满挑选。
+    assert is_excluded_disk_mount("/snap")
+    assert is_excluded_disk_mount("/snap/core20/1234")
+    assert is_excluded_disk_mount("/snap/snapd/999")
+    assert not is_excluded_disk_mount("/")
+    assert not is_excluded_disk_mount("/data")
+    assert not is_excluded_disk_mount("/snapshot")  # 前缀相似也不算
+    assert not is_excluded_disk_mount(None)
+    worst = worst_disk([{"mount": "/snap/core20/1234", "pct": 100.0},
+                        {"mount": "/", "pct": 40.0}])
+    assert worst[0] == "/" and worst[1] == 40.0
+    # 只剩这类挂载：没有最满挂载点，不造 0。
+    assert worst_disk([{"mount": "/snap/core20/1234", "pct": 100.0}]) is None
 
 
 def test_summarize_and_p95():

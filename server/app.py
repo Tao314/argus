@@ -37,7 +37,7 @@ from .system_settings import (
     find_public_tenant, get_public_token, get_system_settings,
     set_public_token, set_system_settings, validate_system_update,
 )
-from .status import STATUS_ORDER, compute_status, p95, summarize
+from .status import STATUS_ORDER, compute_status, is_excluded_disk_mount, p95, summarize
 from .version import APP_VERSION, get_desired_agent_version, rollout_percent
 
 SESSION_TTL = timedelta(days=30)
@@ -533,9 +533,15 @@ def report(agent_id: str, body: ReportBatch, request: Request,
                        batch_id=body.batch_id, point_count=len(body.points)))
     stored = 0
     for point in body.points:
+        # Snap / squashfs 只读镜像挂载不计入磁盘：总览磁盘百分比、
+        # 详情页磁盘图表、历史数据都从这里来，入库前滤掉三处就一致；
+        # 只剩这类挂载时 disks 为空，磁盘就是 None（前端显示 N/A），
+        # 不造 0。
+        disks = [d for d in point.disks
+                 if not is_excluded_disk_mount(d.mount)]
         worst = None
-        if point.disks:
-            worst = max(point.disks, key=lambda d: d.pct)
+        if disks:
+            worst = max(disks, key=lambda d: d.pct)
         db.add(MetricPoint(
             tenant_id=tenant, host_id=host.id, batch_id=body.batch_id,
             ts=point.ts, cpu_pct=point.cpu_pct,
@@ -553,7 +559,7 @@ def report(agent_id: str, body: ReportBatch, request: Request,
             disk_pct=worst.pct if worst else None,
             disk_used_gb=worst.used_gb if worst else None,
             disk_total_gb=worst.total_gb if worst else None))
-        for disk in point.disks:
+        for disk in disks:
             db.add(DiskPoint(tenant_id=tenant, host_id=host.id,
                              batch_id=body.batch_id, ts=point.ts,
                              mount=disk.mount, pct=disk.pct,

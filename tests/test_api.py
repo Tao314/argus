@@ -100,6 +100,34 @@ def test_overview_offline_first_and_worst_disk():
     assert row["metric_scope"] == "container" and row["status"] == "Critical"
 
 
+def test_report_excludes_snap_mounts_from_disk():
+    # /snap 100% 不参与最满挑选：总览显示真实磁盘，历史里也没有它。
+    reg = _register("vps-snap")
+    r = _report(reg["agent_id"], reg["bootstrap_token"], cpu=10.0,
+                disks=[{"mount": "/snap/core20/1234", "pct": 100.0, "used_gb": 1.0, "total_gb": 1.0},
+                       {"mount": "/", "pct": 40.0, "used_gb": 32.0, "total_gb": 80.0}])
+    assert r.status_code == 200
+    row = [h for h in client.get("/api/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    assert row["disk_pct"] == 40.0 and row["disk_mount"] == "/"
+    hist = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    assert [m["mount"] for m in hist["disk_mounts"]] == ["/"]
+    assert [m["mount"] for m in hist["mounts"]] == ["/"]
+
+
+def test_report_only_snap_mounts_shows_disk_na():
+    # 只剩这类挂载：磁盘 None（前端显示 N/A），不造 0，不存 DiskPoint。
+    reg = _register("vps-snap-only")
+    r = _report(reg["agent_id"], reg["bootstrap_token"], cpu=10.0,
+                disks=[{"mount": "/snap/snapd/999", "pct": 100.0, "used_gb": 1.0, "total_gb": 1.0}])
+    assert r.status_code == 200
+    row = [h for h in client.get("/api/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    assert row["disk_pct"] is None and row["disk_mount"] is None
+    hist = client.get(f"/api/hosts/{reg['agent_id']}/history?range=3h").json()
+    assert hist["disk_mounts"] == [] and hist["mounts"] == []
+
+
 def test_overview_row_has_ip_swap_and_disk_io():
     # The overview table shows IP, Swap and disk I/O: they must come
     # from GET /api/hosts itself (scalars + latest-batch points).
