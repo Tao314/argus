@@ -71,3 +71,19 @@ def test_summarize_and_p95():
     assert summarize([]) == (None, None, None)
     assert p95(list(range(1, 101))) == 95
     assert p95([]) is None
+
+
+def test_sanitize_rate_mbps():
+    from server.status import MAX_PLAUSIBLE_RATE_MBPS, sanitize_rate_mbps
+    assert sanitize_rate_mbps(None) is None
+    assert sanitize_rate_mbps(0) == 0
+    # Genuine fast hardware passes untouched: 100 Gbps NIC, and a
+    # multi-NIC aggregate well above it.
+    assert sanitize_rate_mbps(100_000) == 100_000
+    assert sanitize_rate_mbps(800_000) == 800_000
+    assert sanitize_rate_mbps(MAX_PLAUSIBLE_RATE_MBPS) == MAX_PLAUSIBLE_RATE_MBPS
+    # uint64-underflow spike (s-cc2 2026-12-21), negatives, NaN/Inf.
+    assert sanitize_rate_mbps(14_770_325_469_226.0) is None
+    assert sanitize_rate_mbps(-1) is None
+    assert sanitize_rate_mbps(float("nan")) is None
+    assert sanitize_rate_mbps(float("inf")) is None

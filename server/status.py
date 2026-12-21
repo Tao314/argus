@@ -17,6 +17,34 @@ WARN_MEM, CRIT_MEM = 50.0, 80.0
 WARN_DISK, CRIT_DISK = 50.0, 80.0
 STATUS_ORDER = {"Offline": 0, "Critical": 1, "Warning": 2, "Normal": 3}
 
+# Plausibility ceiling for counter-derived rates (net rx/tx, disk
+# read/write), in Mbps. 10 Tbps: two orders above a 100 Gbps NIC and
+# above any realistic multi-NIC / NVMe-array aggregate on one host,
+# so genuine fast hardware is never clipped — but far below the
+# ~1.5e13 Mbps a uint64 counter underflow produces (s-cc2,
+# 2026-12-21: interface counters dropped, old Agent subtracted
+# unguarded). Defence in depth for old Agents that have not upgraded
+# yet; the Agent-side fix is the root fix.
+MAX_PLAUSIBLE_RATE_MBPS = 10_000_000.0
+
+
+def sanitize_rate_mbps(value):
+    """Rate value to store, or None if physically impossible.
+
+    None / negative / NaN / Inf / above the ceiling become None
+    (metric absent for that sample) — the rest of the batch is
+    stored normally; one bad field never loses the whole report.
+    """
+    if value is None:
+        return None
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(v) or v < 0 or v > MAX_PLAUSIBLE_RATE_MBPS:
+        return None
+    return v
+
 
 def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
                    now=None) -> str:

@@ -223,7 +223,15 @@
 
   /* ---------- formatting ---------- */
   function fmtPct(v) { return v == null ? "N/A" : (Math.round(v * 10) / 10) + "%"; }
-  function fmtNum(v, unit) { return v == null ? "N/A" : (Math.round(v * 100) / 100) + (unit || ""); }
+  function fmtNum(v, unit) {
+    if (v == null) return "N/A";
+    // Axis labels must stay short: 400000000 -> "400M", never a
+    // nine-digit string squeezing the chart (2026-12-21 spike).
+    if (Math.abs(v) >= 100000) {
+      return new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 }).format(v) + (unit || "");
+    }
+    return (Math.round(v * 100) / 100) + (unit || "");
+  }
   function fmtUptime(sec) {
     if (sec == null) return "N/A";
     var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
@@ -798,7 +806,9 @@
     return d.getFullYear() + "-" + p(d.getMonth() + 1);
   }
   // Net values are stored in Mbps (megabits/s); one chart, one unit.
+  // Tier up instead of printing ever-longer numbers in Gbps.
   function bitsUnit(maxV) {
+    if (maxV >= 1000000) return { div: 1000000, unit: " Tbps" };
     if (maxV >= 1000) return { div: 1000, unit: " Gbps" };
     if (maxV >= 1) return { div: 1, unit: " Mbps" };
     return { div: 0.001, unit: " Kbps" };
@@ -807,8 +817,13 @@
     var u = bitsUnit(maxV);
     return function (v) { return v == null ? "N/A" : fmtNum(v / u.div, u.unit); };
   }
-  // Disk I/O is stored in Mbps (megabits); the design shows MB/s.
-  function fmtMBps(v) { return v == null ? "N/A" : fmtNum(v / 8, " MB/s"); }
+  // Disk I/O is stored in Mbps (megabits); the design shows MB/s,
+  // tiering to GB/s so fast arrays do not print five-digit MB/s.
+  function fmtMBps(v) {
+    if (v == null) return "N/A";
+    var mb = v / 8;
+    return mb >= 1000 ? fmtNum(mb / 1000, " GB/s") : fmtNum(mb, " MB/s");
+  }
   // Nice ceiling for axis tops: 1/1.5/2/2.5/3/4/5/6/8/10 x power of 10.
   function niceCeil(x) {
     if (!(x > 0)) return 1;

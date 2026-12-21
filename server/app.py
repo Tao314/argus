@@ -37,7 +37,10 @@ from .system_settings import (
     find_public_tenant, get_public_token, get_system_settings,
     set_public_token, set_system_settings, validate_system_update,
 )
-from .status import STATUS_ORDER, compute_status, is_excluded_disk_mount, p95, summarize
+from .status import (
+    STATUS_ORDER, compute_status, is_excluded_disk_mount, p95,
+    sanitize_rate_mbps, summarize,
+)
 from .version import APP_VERSION, get_desired_agent_version, rollout_percent
 
 SESSION_TTL = timedelta(days=30)
@@ -551,8 +554,14 @@ def report(agent_id: str, body: ReportBatch, request: Request,
             mem_used_gb=point.mem_used_gb, swap_pct=point.swap_pct,
             load1=point.load1, load5=point.load5, load15=point.load15,
             steal_pct=point.steal_pct, iowait_pct=point.iowait_pct,
-            net_rx_mbps=point.net_rx_mbps, net_tx_mbps=point.net_tx_mbps,
-            disk_read_mbps=point.disk_read_mbps, disk_write_mbps=point.disk_write_mbps,
+            # Counter-derived rates pass a plausibility ceiling at
+            # ingest: an old Agent whose interface counters dropped
+            # reports a uint64-underflow rate (~1e13 Mbps); store
+            # None for that field instead of poisoning history.
+            net_rx_mbps=sanitize_rate_mbps(point.net_rx_mbps),
+            net_tx_mbps=sanitize_rate_mbps(point.net_tx_mbps),
+            disk_read_mbps=sanitize_rate_mbps(point.disk_read_mbps),
+            disk_write_mbps=sanitize_rate_mbps(point.disk_write_mbps),
             ping_ms=point.ping_ms, ping_loss_pct=point.ping_loss_pct,
             uptime_sec=point.uptime_sec,
             disk_mount=worst.mount if worst else None,

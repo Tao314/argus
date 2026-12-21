@@ -64,7 +64,13 @@ type processSample struct {
 type collector struct {
 	lastNetRx, lastNetTx        uint64
 	lastDiskRead, lastDiskWrite uint64
-	lastSampleAt                time.Time
+	// Baselines exist only after the first successful read of that
+	// counter group. A separate flag (not "last != 0") so a counter
+	// legitimately at 0 still counts as a baseline, and the first
+	// sample after Agent start never divides a lifetime cumulative
+	// total by one sample interval.
+	hasLastNet, hasLastDisk bool
+	lastSampleAt            time.Time
 	// Previous cpu.Times snapshot: User/System/Steal/IOWait are
 	// per-interval deltas, so the first sample has no delta to
 	// report and leaves them nil (never a faked 0).
@@ -75,6 +81,22 @@ type collector struct {
 func newCollector() *collector { return &collector{} }
 
 func f64(v float64) *float64 { return &v }
+
+// counterRateMbps turns a cumulative byte counter into a per-interval
+// rate in Mbps. It returns nil (metric absent, never a faked number)
+// when there is no baseline yet, or when the counter went DOWN:
+// interface removed/recreated (docker veth churn), driver reload, or
+// a 32-bit counter wrapping. The old code subtracted uint64s
+// unguarded, so a counter drop underflowed to ~2^64 bytes and
+// reported ~1.5e13 Mbps for one interval (s-cc2, 2026-12-21).
+// The caller always stores the new counter as the next baseline, so
+// a reset costs exactly one missing sample, then rates are normal.
+func counterRateMbps(cur, last uint64, hasLast bool, interval float64) *float64 {
+	if !hasLast || cur < last || interval <= 0 {
+		return nil
+	}
+	return f64(float64(cur-last) * 8 / interval / 1e6)
+}
 
 // run isolates one collector: panic/error -> module name in failed list.
 func (c *collector) run(failed *[]string, name string, fn func() error) {
@@ -129,11 +151,18 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 			// sample: the cumulative totals alone would be a
 			// lifetime average that barely moves.
 			dTotal := total(cur) - total(c.lastTimes)
-			if dTotal > 0 {
-				s.Steal = f64((cur.Steal - c.lastTimes.Steal) / dTotal * 100)
-				s.IOWait = f64((cur.Iowait - c.lastTimes.Iowait) / dTotal * 100)
-				s.CPUUser = f64((cur.User - c.lastTimes.User) / dTotal * 100)
-				s.CPUSystem = f64((cur.System - c.lastTimes.System) / dTotal * 100)
+			dSteal := cur.Steal - c.lastTimes.Steal
+			dIOWait := cur.Iowait - c.lastTimes.Iowait
+			dUser := cur.User - c.lastTimes.User
+			dSystem := cur.System - c.lastTimes.System
+			// Counter reset (e.g. VM snapshot restore) makes deltas
+			// negative; report nothing that interval rather than a
+			// negative or >100% share. Baseline below still updates.
+			if dTotal > 0 && dSteal >= 0 && dIOWait >= 0 && dUser >= 0 && dSystem >= 0 {
+				s.Steal = f64(dSteal / dTotal * 100)
+				s.IOWait = f64(dIOWait / dTotal * 100)
+				s.CPUUser = f64(dUser / dTotal * 100)
+				s.CPUSystem = f64(dSystem / dTotal * 100)
 			}
 		}
 		c.lastTimes = cur
@@ -192,11 +221,12 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 			return err
 		}
 		if len(counters) > 0 {
-			if c.lastNetRx != 0 || c.lastNetTx != 0 {
-				s.NetRxMbps = f64(float64(counters[0].BytesRecv-c.lastNetRx) * 8 / interval / 1e6)
-				s.NetTxMbps = f64(float64(counters[0].BytesSent-c.lastNetTx) * 8 / interval / 1e6)
-			}
+			// Per-direction: one counter resetting must not void
+			// the other direction's valid rate.
+			s.NetRxMbps = counterRateMbps(counters[0].BytesRecv, c.lastNetRx, c.hasLastNet, interval)
+			s.NetTxMbps = counterRateMbps(counters[0].BytesSent, c.lastNetTx, c.hasLastNet, interval)
 			c.lastNetRx, c.lastNetTx = counters[0].BytesRecv, counters[0].BytesSent
+			c.hasLastNet = true
 		}
 		return nil
 	})
@@ -210,11 +240,13 @@ func (c *collector) sample() (metricSample, []string, []processSample) {
 			r += io.ReadBytes
 			w += io.WriteBytes
 		}
-		if c.lastDiskRead != 0 || c.lastDiskWrite != 0 {
-			s.DiskReadMbps = f64(float64(r-c.lastDiskRead) * 8 / interval / 1e6)
-			s.DiskWriteMbps = f64(float64(w-c.lastDiskWrite) * 8 / interval / 1e6)
-		}
+		// Same counter-reset guard as network: a device disappearing
+		// from IOCounters (loop/dm teardown) drops the summed total,
+		// and the unguarded uint64 subtraction underflowed the same way.
+		s.DiskReadMbps = counterRateMbps(r, c.lastDiskRead, c.hasLastDisk, interval)
+		s.DiskWriteMbps = counterRateMbps(w, c.lastDiskWrite, c.hasLastDisk, interval)
 		c.lastDiskRead, c.lastDiskWrite = r, w
+		c.hasLastDisk = true
 		return nil
 	})
 	c.run(&failed, "uptime", func() error {

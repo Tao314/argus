@@ -177,3 +177,24 @@ def test_overview_timestamps_carry_utc_offset():
 def test_version_and_health():
     assert client.get("/api/version").json() == {"version": "0.1.1"}
     assert client.get("/health").json() == {"ok": True}
+
+
+def test_report_implausible_rates_stored_as_none():
+    # Old Agent counter-underflow spike must not poison history:
+    # impossible fields become None, the batch and its sane fields
+    # (incl. a genuine 100 Gbps rate) are stored normally.
+    reg = _register("vps-spike")
+    points = [{"ts": NOW, "cpu_pct": 10.0, "mem_pct": 20.0,
+               "net_rx_mbps": 14_770_325_469_226.0, "net_tx_mbps": 100_000.0,
+               "disk_read_mbps": -5.0, "disk_write_mbps": 800_000.0,
+               "disks": [{"mount": "/", "pct": 40.0, "used_gb": 32.0, "total_gb": 80.0}]}]
+    r = client.post(f"/api/hosts/{reg['agent_id']}/report",
+                    json={"batch_id": "b1", "agent_version": "0.1.1",
+                          "points": points, "processes": []},
+                    headers={"X-Agent-Token": reg["bootstrap_token"]})
+    assert r.status_code == 200, r.text
+    assert r.json()["points_stored"] == 1
+    row = [h for h in client.get("/api/hosts").json()["hosts"]
+           if h["agent_id"] == reg["agent_id"]][0]
+    assert row["net_rx_mbps"] is None and row["net_tx_mbps"] == 100_000.0
+    assert row["disk_read_mbps"] is None and row["disk_write_mbps"] == 800_000.0

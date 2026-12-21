@@ -253,3 +253,30 @@ func TestIsExcludedDiskMount(t *testing.T) {
 		}
 	}
 }
+
+// Counter reset / interface removal must void that interval's rate,
+// never underflow uint64 into a ~1e13 Mbps spike (s-cc2 2026-12-21).
+func TestCounterRateMbps(t *testing.T) {
+	// No baseline (first sample after Agent start): absent, even
+	// though the cumulative counter is huge.
+	if v := counterRateMbps(1<<40, 0, false, 10); v != nil {
+		t.Fatalf("no-baseline rate = %v, want nil", *v)
+	}
+	// Normal delta: 12.5 MB in 10s = 10 Mbps.
+	if v := counterRateMbps(12_500_000, 0, true, 10); v == nil || *v != 10 {
+		t.Fatalf("normal rate = %v, want 10", v)
+	}
+	// Counter went down (veth removed / reset): absent, not wrapped.
+	if v := counterRateMbps(1_000, 1<<40, true, 10); v != nil {
+		t.Fatalf("reset rate = %v, want nil", *v)
+	}
+	// Idle counter: a real 0 is reported as 0.
+	if v := counterRateMbps(5_000, 5_000, true, 10); v == nil || *v != 0 {
+		t.Fatalf("idle rate = %v, want 0", v)
+	}
+	// Baseline legitimately 0 still works (old "last != 0" check
+	// would have skipped or misjudged this).
+	if v := counterRateMbps(0, 0, true, 10); v == nil || *v != 0 {
+		t.Fatalf("zero-baseline rate = %v, want 0", v)
+	}
+}
