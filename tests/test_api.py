@@ -81,14 +81,14 @@ def test_duplicate_batch_is_idempotent():
     assert detail["cpu"]["latest"] == 32.0
 
 
-def test_overview_offline_first_and_worst_disk():
+def test_overview_offline_first_and_aggregate_disk():
     reg = _register("vps-offline")
     # Never reported -> Offline; all Offline rows precede any Normal row.
     hosts = client.get("/api/hosts").json()["hosts"]
     statuses = [h["status"] for h in hosts]
     assert statuses == sorted(statuses, key=lambda s: {"Offline": 0, "Critical": 1, "Warning": 2, "Normal": 3}[s])
     assert [h for h in hosts if h["agent_id"] == reg["agent_id"]][0]["status"] == "Offline"
-    # Worst mount, not the average, is shown.
+    # Card disk is total used / total capacity over real mounts.
     reg2 = _register("vps-disk", scope="container")
     r = _report(reg2["agent_id"], reg2["bootstrap_token"], cpu=10.0,
                 disks=[{"mount": "/", "pct": 52.0, "used_gb": 41.6, "total_gb": 80.0},
@@ -96,12 +96,13 @@ def test_overview_offline_first_and_worst_disk():
     assert r.status_code == 200
     row = [h for h in client.get("/api/hosts").json()["hosts"]
            if h["agent_id"] == reg2["agent_id"]][0]
-    assert row["disk_pct"] == 96.0 and row["disk_mount"] == "/data"
+    assert abs(row["disk_pct"] - 100.0 * 521.6 / 580.0) < 1e-9
+    assert row["disk_mount"] == "/data"
     assert row["metric_scope"] == "container" and row["status"] == "Critical"
 
 
 def test_report_excludes_snap_mounts_from_disk():
-    # /snap 100% 不参与最满挑选：总览显示真实磁盘，历史里也没有它。
+    # /snap 100% 不参与磁盘总口径：总览显示真实磁盘，历史里也没有它。
     reg = _register("vps-snap")
     r = _report(reg["agent_id"], reg["bootstrap_token"], cpu=10.0,
                 disks=[{"mount": "/snap/core20/1234", "pct": 100.0, "used_gb": 1.0, "total_gb": 1.0},

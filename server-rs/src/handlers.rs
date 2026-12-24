@@ -1120,9 +1120,14 @@ pub async fn report(
                 .iter()
                 .filter(|d| !status::is_excluded_disk_mount(&d.mount))
                 .collect();
-            let worst = disks.iter().max_by(|a, b| {
-                a.pct.partial_cmp(&b.pct).unwrap_or(std::cmp::Ordering::Equal)
-            });
+            // Card disk = total used / total capacity over real
+            // mounts (small mounts filtered, bind duplicates once);
+            // disk_points below keeps every mount for the detail page.
+            let disk_items: Vec<(&str, f64, f64, f64)> = disks
+                .iter()
+                .map(|d| (d.mount.as_str(), d.pct, d.used_gb, d.total_gb))
+                .collect();
+            let disk_agg = status::aggregate_disk(&disk_items);
             let f = |name: &str| point.fields.get(name).copied().flatten();
             tx.execute(
                 "INSERT INTO metric_points (tenant_id, host_id, batch_id, ts, cpu_pct,
@@ -1144,10 +1149,10 @@ pub async fn report(
                     status::sanitize_rate_mbps(f("disk_read_mbps")),
                     status::sanitize_rate_mbps(f("disk_write_mbps")),
                     f("ping_ms"), f("ping_loss_pct"), point.uptime_sec,
-                    worst.map(|d| d.mount.clone()),
-                    worst.map(|d| d.pct),
-                    worst.map(|d| d.used_gb),
-                    worst.map(|d| d.total_gb),
+                    disk_agg.as_ref().map(|d| d.0.clone()),
+                    disk_agg.as_ref().map(|d| d.1),
+                    disk_agg.as_ref().map(|d| d.2),
+                    disk_agg.as_ref().map(|d| d.3),
                 ],
             )
             .map_err(|e| err(500, &e.to_string()))?;

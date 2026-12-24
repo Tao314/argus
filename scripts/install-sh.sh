@@ -9,13 +9,13 @@
 # runs the agent once and verifies the centre received the report.
 # No resident process, no binary, works on BusyBox ash.
 #
-# Overrides (testing / Unraid persistence):
+# Overrides (testing / non-default locations):
 #   ARGUS_INSTALL_DIR   agent script dir   (default /usr/local/bin)
 #   ARGUS_CONFIG_DIR    config dir         (default /etc/argus-agent)
 #   ARGUS_DATA_DIR      state/spool dir    (default /var/lib/argus-agent)
 #   ARGUS_SKIP_CRON=1   do not touch crontab (caller manages cron)
 #   ARGUS_AGENT_SCRIPT  local agent script file instead of download
-#   ARGUS_DISK_INTERVAL_SEC  cache df result N seconds (NAS spin-down)
+#   ARGUS_DISK_INTERVAL_SEC  df cache seconds (default 600 in agent)
 set -eu
 
 CENTRE="${ARGUS_CENTRE_URL:-}"
@@ -105,7 +105,7 @@ fi
 chmod 600 "$CONFIG"
 
 # Cron: two entries offset by 30s. The env var pins the config path so
-# non-default locations (e.g. Unraid /boot/config/argus) keep working.
+# non-default locations keep working.
 CRON_CMD="ARGUS_AGENT_CONFIG=$CONFIG sh $AGENT"
 if [ "${ARGUS_SKIP_CRON:-}" = "1" ]; then
     echo "提示：ARGUS_SKIP_CRON=1，未修改 crontab；请自行添加两条错开 30 秒的 cron："

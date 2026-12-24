@@ -1,7 +1,7 @@
 """T1: pure status / summary logic."""
 from datetime import datetime, timedelta, timezone
 
-from server.status import compute_status, is_excluded_disk_mount, p95, summarize, worst_disk
+from server.status import aggregate_disk, compute_status, is_excluded_disk_mount, p95, summarize
 
 NOW = datetime(2026, 11, 30, 13, 0, tzinfo=timezone.utc)
 
@@ -44,14 +44,32 @@ def test_threshold_boundaries_50_80():
     assert compute_status(NOW, 60, 60, 10, 80, now=NOW) == "Critical"
 
 
-def test_worst_disk_never_average():
-    worst = worst_disk([{"mount": "/", "pct": 52.0}, {"mount": "/data", "pct": 96.0}])
-    assert worst[0] == "/data" and worst[1] == 96.0
-    assert worst_disk([]) is None
+def test_aggregate_disk_total_used_over_total_capacity():
+    # 统一口径：总已用÷总容量，不是最满盘。
+    mount, pct, used, total = aggregate_disk([
+        {"mount": "/", "pct": 50.0, "used_gb": 10.0, "total_gb": 20.0},
+        {"mount": "/data", "pct": 90.0, "used_gb": 90.0, "total_gb": 100.0}])
+    assert mount == "/data"
+    assert abs(pct - 100.0 * 100.0 / 120.0) < 1e-9
+    assert (used, total) == (100.0, 120.0)
+    assert aggregate_disk([]) is None
 
 
-def test_worst_disk_excludes_snap_and_squashfs_mounts():
-    # /snap 挂载常年 100%（Ubuntu snap 只读镜像），不参与最满挑选。
+def test_aggregate_disk_filters_small_and_bind_duplicates():
+    mount, pct, used, total = aggregate_disk([
+        {"mount": "/", "pct": 40.0, "used_gb": 0.4, "total_gb": 1.0},
+        {"mount": "/tmp/ov", "pct": 99.0, "used_gb": 0.35, "total_gb": 0.355},
+        {"mount": "/data", "pct": 50.0, "used_gb": 50.0, "total_gb": 100.0},
+        {"mount": "/bind/data", "pct": 50.0, "used_gb": 50.0, "total_gb": 100.0}])
+    assert (used, total) == (50.4, 101.0)
+    # 只剩小挂载：回退计入，不造缺失。
+    _, pct, _, _ = aggregate_disk(
+        [{"mount": "/data", "pct": 80.0, "used_gb": 0.8, "total_gb": 1.0}])
+    assert abs(pct - 80.0) < 1e-9
+
+
+def test_aggregate_disk_excludes_snap_mounts():
+    # /snap 挂载常年 100%（Ubuntu snap 只读镜像），不参与磁盘总口径。
     assert is_excluded_disk_mount("/snap")
     assert is_excluded_disk_mount("/snap/core20/1234")
     assert is_excluded_disk_mount("/snap/snapd/999")
@@ -59,11 +77,14 @@ def test_worst_disk_excludes_snap_and_squashfs_mounts():
     assert not is_excluded_disk_mount("/data")
     assert not is_excluded_disk_mount("/snapshot")  # 前缀相似也不算
     assert not is_excluded_disk_mount(None)
-    worst = worst_disk([{"mount": "/snap/core20/1234", "pct": 100.0},
-                        {"mount": "/", "pct": 40.0}])
-    assert worst[0] == "/" and worst[1] == 40.0
-    # 只剩这类挂载：没有最满挂载点，不造 0。
-    assert worst_disk([{"mount": "/snap/core20/1234", "pct": 100.0}]) is None
+    agg = aggregate_disk([{"mount": "/snap/core20/1234", "pct": 100.0,
+                           "used_gb": 0.1, "total_gb": 0.1},
+                          {"mount": "/", "pct": 40.0,
+                           "used_gb": 8.0, "total_gb": 20.0}])
+    assert agg[0] == "/" and agg[1] == 40.0
+    # 只剩这类挂载：没有真实磁盘，不造 0。
+    assert aggregate_disk([{"mount": "/snap/core20/1234", "pct": 100.0,
+                            "used_gb": 0.1, "total_gb": 0.1}]) is None
 
 
 def test_summarize_and_p95():

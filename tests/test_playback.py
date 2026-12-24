@@ -65,7 +65,8 @@ def _points(prefix, cpus):
              "load15": 0.3 * (i + 1),
              "net_rx_mbps": 1.5 * (i + 1), "net_tx_mbps": 0.5 * (i + 1),
              "uptime_sec": 1000 + i * 5,
-             "disks": [{"mount": "/", "pct": 20.0 + i, "used_gb": 16.0, "total_gb": 80.0}]}
+             "disks": [{"mount": "/", "pct": 20.0 + i,
+                        "used_gb": 20.0 + i, "total_gb": 100.0}]}
             for i, c in enumerate(cpus)]
 
 

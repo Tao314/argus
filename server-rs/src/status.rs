@@ -64,6 +64,67 @@ pub fn is_excluded_disk_mount(mount: &str) -> bool {
     mount == "/snap" || mount.starts_with("/snap/")
 }
 
+/// Mounts below this capacity (GB) are noise for the card figure:
+/// loop images, overlay leftovers, tiny tmp mounts. The root mount is
+/// exempt so a small VPS root disk is never filtered away.
+pub const SMALL_MOUNT_GB: f64 = 2.0;
+
+/// Card disk figure, one generic rule for every machine: total used
+/// / total capacity over real mounts. Real = not snap/pseudo, not a
+/// small mount (< SMALL_MOUNT_GB, root exempt), bind duplicates
+/// counted once (identical used+total). No per-platform branches.
+/// Items are (mount, pct, used_gb, total_gb); returns
+/// (representative mount, pct, used_gb, total_gb).
+pub fn aggregate_disk(
+    items: &[(&str, f64, f64, f64)],
+) -> Option<(String, f64, f64, f64)> {
+    let usable: Vec<&(&str, f64, f64, f64)> = items
+        .iter()
+        .filter(|(m, pct, used, total)| {
+            !is_excluded_disk_mount(m)
+                && pct.is_finite()
+                && used.is_finite()
+                && *used >= 0.0
+                && total.is_finite()
+                && *total > 0.0
+        })
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    let mut picked: Vec<&(&str, f64, f64, f64)> = usable
+        .iter()
+        .copied()
+        .filter(|(m, _, _, total)| !(*total < SMALL_MOUNT_GB && *m != "/"))
+        .collect();
+    if picked.is_empty() {
+        picked = usable.clone();
+    }
+    // Bind-mount duplicates: identical used+total is the same
+    // filesystem seen twice; count it once.
+    let mut deduped: Vec<&(&str, f64, f64, f64)> = Vec::new();
+    for item in picked {
+        if deduped
+            .iter()
+            .any(|d| (d.2 - item.2).abs() < 1e-9 && (d.3 - item.3).abs() < 1e-9)
+        {
+            continue;
+        }
+        deduped.push(item);
+    }
+    let used: f64 = deduped.iter().map(|d| d.2).sum();
+    let total: f64 = deduped.iter().map(|d| d.3).sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mount = deduped
+        .iter()
+        .max_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|d| d.0.to_string())
+        .unwrap_or_default();
+    Some((mount, 100.0 * used / total, used, total))
+}
+
 /// (avg, max, latest) over non-None values.
 pub fn summarize(values: &[Option<f64>]) -> (Option<f64>, Option<f64>, Option<f64>) {
     let vals: Vec<f64> = values.iter().flatten().copied().collect();
@@ -190,6 +251,39 @@ mod tests {
             compute_status(Some(now), 60, None, Some(80.0), None, now),
             "Critical"
         );
+    }
+
+    #[test]
+    fn aggregate_disk_total_used_over_total_capacity() {
+        // Unified rule: sum used / sum total, never worst mount.
+        let (mount, pct, used, total) = aggregate_disk(&[
+            ("/", 50.0, 10.0, 20.0),
+            ("/data", 90.0, 90.0, 100.0),
+        ])
+        .unwrap();
+        assert_eq!(mount, "/data");
+        assert!((pct - 100.0 * 100.0 / 120.0).abs() < 1e-9);
+        assert_eq!((used, total), (100.0, 120.0));
+        assert!(aggregate_disk(&[]).is_none());
+    }
+
+    #[test]
+    fn aggregate_disk_filters_small_and_bind_duplicates() {
+        // Small mounts (<2GB, root exempt) and snap do not count;
+        // identical used+total is a bind duplicate, counted once.
+        let (_, pct, used, total) = aggregate_disk(&[
+            ("/", 40.0, 0.4, 1.0),
+            ("/tmp/ov", 99.0, 0.35, 0.355),
+            ("/snap/core/1", 100.0, 0.1, 0.1),
+            ("/data", 50.0, 50.0, 100.0),
+            ("/bind/data", 50.0, 50.0, 100.0),
+        ])
+        .unwrap();
+        assert_eq!((used, total), (50.4, 101.0));
+        assert!((pct - 100.0 * 50.4 / 101.0).abs() < 1e-9);
+        // Only small non-root mounts: fall back, never fake missing.
+        let (_, pct, _, _) = aggregate_disk(&[("/data", 80.0, 0.8, 1.0)]).unwrap();
+        assert!((pct - 80.0).abs() < 1e-9);
     }
 
     #[test]

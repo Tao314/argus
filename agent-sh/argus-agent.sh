@@ -20,14 +20,14 @@
 #   token=xxx            (one-time bootstrap first, then persistent)
 #   state_dir=/var/lib/argus-agent
 #   spool_dir=/var/lib/argus-agent/spool
-#   disk_interval_sec=600   (optional; cache df result, NAS spin-down)
+#   disk_interval_sec=600   (optional; df cache seconds, default 600)
 #
 # Auto-update: report response carries sh_agent_version +
 # sh_agent_sha256; a newer script is downloaded from $centre/agent.sh,
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.1"
+ARGUS_AGENT_SH_VERSION="0.2.2"
 
 case "${1:-}" in
     --version) echo "argus-agent-sh $ARGUS_AGENT_SH_VERSION"; exit 0 ;;
@@ -37,7 +37,7 @@ esac
 CONFIG="${ARGUS_AGENT_CONFIG:-/etc/argus-agent/config}"
 [ -f "$CONFIG" ] || exit 1
 
-CENTRE=""; AGENT_ID=""; TOKEN=""; STATE_DIR=""; SPOOL_DIR=""; DISK_INTERVAL=0
+CENTRE=""; AGENT_ID=""; TOKEN=""; STATE_DIR=""; SPOOL_DIR=""; DISK_INTERVAL=600
 while IFS='=' read -r k v; do
     case "$k" in
         centre_url) CENTRE="$v" ;;
@@ -52,7 +52,7 @@ done < "$CONFIG"
 CENTRE="${CENTRE%/}"
 STATE_DIR="${STATE_DIR:-/var/lib/argus-agent}"
 SPOOL_DIR="${SPOOL_DIR:-$STATE_DIR/spool}"
-case "$DISK_INTERVAL" in *[!0-9]*|"") DISK_INTERVAL=0 ;; esac
+case "$DISK_INTERVAL" in *[!0-9]*|"") DISK_INTERVAL=600 ;; esac
 mkdir -p "$STATE_DIR" "$SPOOL_DIR" 2>/dev/null || exit 1
 
 SELF="$0"
@@ -428,11 +428,12 @@ eval "$(printf '%s\n' "$COLLECTED" | grep -E '^(cpu_pct|cpu_user_pct|cpu_system_
 
 # --- disks (usage per mount) ------------------------------------------
 # df -P -k: filesystem 1024-blocks used available capacity mount.
-# Exclude pseudo filesystems and snap mounts, dedupe by device
-# (bind mounts), keep the shortest mount path per device.
-# disk_interval_sec>0 caches the result in state_dir: on NAS boxes
-# (Unraid) df can wake spun-down array disks, so usage is refreshed
-# at most once per interval (e.g. 600s) and reused between runs.
+# Exclude pseudo filesystems, snap mounts and small mounts
+# (<2GiB, root exempt); dedupe by device (bind mounts), keep the
+# shortest mount path per device. One generic rule, every Linux.
+# df result is cached disk_interval_sec (default 600) in state_dir:
+# usage changes slowly and df can wake spun-down disks, so it is
+# refreshed at most once per interval and reused between runs.
 DISKS_JSON=""
 if [ "$DISK_INTERVAL" -gt 0 ] && [ -f "$STATE_DIR/disks.cache" ] && [ -f "$STATE_DIR/disks.ts" ]; then
     disk_ts=$(cat "$STATE_DIR/disks.ts" 2>/dev/null || echo 0)
@@ -450,8 +451,9 @@ done | awk '
         mount = $6;
         for (i = 7; i <= NF; i++) mount = mount " " $i;
         if (mount ~ /^\/(proc|sys|dev|run|snap)(\/|$)/) next;
-        if (dev ~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|overlay|shm|none|udev)$/) next;
+        if (dev ~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|overlay|shm|none|udev|rootfs)$/) next;
         if (total_kb + 0 <= 0) next;
+        if (total_kb + 0 < 2097152 && mount != "/") next;
         if (dev in seen && length(seen[dev]) <= length(mount)) next;
         seen[dev] = mount;
         pct[dev] = (used_kb + avail_kb > 0) ? 100 * used_kb / (used_kb + avail_kb) : 0;

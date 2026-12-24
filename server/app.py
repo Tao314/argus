@@ -38,8 +38,8 @@ from .system_settings import (
     set_public_token, set_system_settings, validate_system_update,
 )
 from .status import (
-    STATUS_ORDER, compute_status, is_excluded_disk_mount, p95,
-    sanitize_rate_mbps, summarize,
+    STATUS_ORDER, aggregate_disk, compute_status, is_excluded_disk_mount,
+    p95, sanitize_rate_mbps, summarize,
 )
 from .version import APP_VERSION, get_desired_agent_version, rollout_percent
 
@@ -542,9 +542,11 @@ def report(agent_id: str, body: ReportBatch, request: Request,
         # 不造 0。
         disks = [d for d in point.disks
                  if not is_excluded_disk_mount(d.mount)]
-        worst = None
-        if disks:
-            worst = max(disks, key=lambda d: d.pct)
+        # 卡片磁盘统一口径：真实挂载总已用÷总容量（小挂载过滤、
+        # bind 去重）；disk_points 仍存全部挂载供详情页。
+        agg = aggregate_disk([{"mount": d.mount, "pct": d.pct,
+                               "used_gb": d.used_gb,
+                               "total_gb": d.total_gb} for d in disks])
         db.add(MetricPoint(
             tenant_id=tenant, host_id=host.id, batch_id=body.batch_id,
             ts=point.ts, cpu_pct=point.cpu_pct,
@@ -564,10 +566,10 @@ def report(agent_id: str, body: ReportBatch, request: Request,
             disk_write_mbps=sanitize_rate_mbps(point.disk_write_mbps),
             ping_ms=point.ping_ms, ping_loss_pct=point.ping_loss_pct,
             uptime_sec=point.uptime_sec,
-            disk_mount=worst.mount if worst else None,
-            disk_pct=worst.pct if worst else None,
-            disk_used_gb=worst.used_gb if worst else None,
-            disk_total_gb=worst.total_gb if worst else None))
+            disk_mount=agg[0] if agg else None,
+            disk_pct=agg[1] if agg else None,
+            disk_used_gb=agg[2] if agg else None,
+            disk_total_gb=agg[3] if agg else None))
         for disk in disks:
             db.add(DiskPoint(tenant_id=tenant, host_id=host.id,
                              batch_id=body.batch_id, ts=point.ts,

@@ -2,7 +2,8 @@
 
 Offline: no report for max(180s, 3 x report_interval).
 Warning/Critical thresholds are display defaults, not alert rules.
-Disk: overview uses the worst (highest pct) mount, never an average.
+Disk: overview card uses total used / total capacity over real mounts
+(small mounts filtered, bind duplicates once), one generic rule.
 p95: nearest-rank, computed server-side from stored raw points.
 """
 import math
@@ -72,20 +73,47 @@ def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
 
 def is_excluded_disk_mount(mount) -> bool:
     """Snap / squashfs 只读镜像挂载不算真实磁盘：Ubuntu 的 /snap
-    挂载常年 100%，参与“最满挂载点”会让磁盘恒显 100%。中心端按
-    挂载路径排除；Agent 端同时按 fstype 排除 squashfs（老 Agent
-    照常上报也能滤掉）。"""
+    挂载常年 100%，参与磁盘总口径会污染。中心端按挂载路径排除；
+    Agent 端同时按 fstype 排除 squashfs（老 Agent 照常上报也能滤掉）。"""
     return mount == "/snap" or (mount or "").startswith("/snap/")
 
 
-def worst_disk(disks):
-    """Return (mount, pct, used_gb, total_gb) of the most dangerous mount."""
-    usable = [d for d in disks if d.get("pct") is not None
+# 小于此容量（GB）的挂载是噪声（loop 镜像、overlay 残留、小 tmp），
+# 不进卡片磁盘总口径；根挂载豁免，小 VPS 根盘不被误杀。
+SMALL_MOUNT_GB = 2.0
+
+
+def aggregate_disk(disks):
+    """卡片磁盘统一口径：真实挂载总已用 ÷ 总容量，无平台特例。
+
+    真实 = 非 snap/伪文件系统、非小挂载（<2GB，根豁免）、bind 重复
+    （used+total 完全相同）只计一次。全被滤掉时回退到过滤前集合，
+    不造缺失。返回 (代表挂载, pct, used_gb, total_gb) 或 None。
+    """
+    usable = [d for d in disks
+              if d.get("pct") is not None
+              and d.get("used_gb") is not None and d["used_gb"] >= 0
+              and d.get("total_gb") and d["total_gb"] > 0
               and not is_excluded_disk_mount(d.get("mount"))]
     if not usable:
         return None
-    worst = max(usable, key=lambda d: d["pct"])
-    return worst.get("mount"), worst["pct"], worst.get("used_gb"), worst.get("total_gb")
+    picked = [d for d in usable
+              if not (d["total_gb"] < SMALL_MOUNT_GB and d.get("mount") != "/")]
+    if not picked:
+        picked = usable
+    deduped = []
+    for d in picked:
+        if any(abs(x["used_gb"] - d["used_gb"]) < 1e-9
+               and abs(x["total_gb"] - d["total_gb"]) < 1e-9
+               for x in deduped):
+            continue
+        deduped.append(d)
+    used = sum(d["used_gb"] for d in deduped)
+    total = sum(d["total_gb"] for d in deduped)
+    if total <= 0:
+        return None
+    mount = max(deduped, key=lambda d: d["total_gb"]).get("mount")
+    return mount, 100.0 * used / total, used, total
 
 
 def summarize(values):
