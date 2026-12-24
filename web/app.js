@@ -237,8 +237,22 @@
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
   function restartPoll(fn) { stopPoll(); pollTimer = setInterval(fn, pollMs); }
-  function stopDisplay() { if (displayTimer) { clearInterval(displayTimer); displayTimer = null; } }
-  function startDisplay() { stopDisplay(); displayTimer = setInterval(displayTick, DISPLAY_MS); }
+  function stopDisplay() { if (displayTimer) { clearTimeout(displayTimer); displayTimer = null; } }
+  // Strict 1 s cadence (Tristan 2026-12-24: digits seemed not to move
+  // once a second): align to the wall-clock second boundary with a
+  // self-correcting timeout chain -- setInterval drifts and its phase
+  // is arbitrary, so ticks landed at uneven-feeling moments. The
+  // display tick is the ONLY painter of live values; the 2 s poll
+  // only stores fresh real points (see syncPlayback), otherwise its
+  // async arrival painted off-phase between ticks.
+  function startDisplay() {
+    stopDisplay();
+    var delay = DISPLAY_MS - (Date.now() % DISPLAY_MS);
+    displayTimer = setTimeout(function tick() {
+      displayTick();
+      displayTimer = setTimeout(tick, DISPLAY_MS - (Date.now() % DISPLAY_MS));
+    }, delay);
+  }
   // The centre may change the sample interval from the settings page;
   // the fetch interval follows it. An illegal or missing value keeps
   // the 10 s default.
@@ -1052,13 +1066,20 @@
     return out;
   }
   function syncPlayback(hosts) {
-    lastHosts = hosts;
-    if (showDeleted) return;
-    var nowMs = Date.now();
+    // Store only -- never paint here. The poll resolves at arbitrary
+    // phase (fetch latency), and painting on arrival broke the strict
+    // 1 s display cadence (two paints close together, then a gap).
+    // The aligned display tick paints within a second; the table's
+    // first paint already carries values from renderOverview.
+    // Carry the OU wobble state across polls: each poll brings fresh
+    // host objects, and losing _ou/_ouT reset the wobble every 2 s.
+    var prev = {};
+    lastHosts.forEach(function (h) { prev[h.agent_id] = h; });
     hosts.forEach(function (h) {
-      var card = gridCard(h.agent_id);
-      if (card) paintValues(card, interpValues(h, nowMs), h);
+      var p = prev[h.agent_id];
+      if (p && p._ou) { h._ou = p._ou; h._ouT = p._ouT; }
     });
+    lastHosts = hosts;
   }
 
   /* ---------- detail: history charts (static) ----------
