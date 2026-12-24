@@ -167,9 +167,19 @@
     var headers = { "Content-Type": "application/json" };
     var tk = token();
     if (tk) headers["Authorization"] = "Bearer " + tk;
+    // Hosts-list reads time out after 20 s instead of leaving the
+    // overview on "loading" forever (2026-12-24 cold overview took
+    // ~60 s); the poll retries on its next tick. Other calls keep
+    // the browser default (install/report actions may be slow).
+    var ctrl = null, timer = null;
+    if (dedupeKey && typeof AbortController !== "undefined") {
+      ctrl = new AbortController();
+      timer = setTimeout(function () { ctrl.abort(); }, 20000);
+    }
     var p = fetch(path, {
       method: method,
       headers: headers,
+      signal: ctrl ? ctrl.signal : undefined,
       body: opts.body ? JSON.stringify(opts.body) : undefined
     }).then(function (res) {
       return res.json().catch(function () { return {}; }).then(function (data) {
@@ -180,9 +190,12 @@
         return data;
       });
     }).catch(function (e) {
+      if (e && e.name === "AbortError") throw new Error(t("network_error"));
       if (e instanceof TypeError) throw new Error(t("network_error"));
       throw e;
     });
+    if (timer) p.then(function () { clearTimeout(timer); },
+                       function () { clearTimeout(timer); });
     if (dedupeKey) {
       hostsInflight[dedupeKey] = p;
       // Registered before any caller handler, so a load triggered
@@ -280,13 +293,6 @@
     if (d) return d + "d " + h + "h";
     if (h) return h + "h " + m + "m";
     return m + "m";
-  }
-  // Top CPU process of the latest batch snapshot ("nginx 7.2%"). The
-  // Agent only reports the Top 10 snapshot, never a total process
-  // count, so no count is shown here — a count would be invented.
-  function topProcText(procs) {
-    var p = (procs && procs.length) ? procs[0] : null;
-    return p ? p.name + " " + fmtNum(p.cpu_pct) + "%" : "—";
   }
   // Disk I/O, one item: "读 1.2 MB/s 写 0.8 MB/s" (stored in Mbps).
   function diskIoText(r, w) {
@@ -521,8 +527,6 @@
     if (h.disk_read_mbps != null || h.disk_write_mbps != null) {
       items.push('<span class="x-item">' + esc(t("disk_read")) + "/" + esc(t("disk_write")) + ' <b><span data-field="diskio">' + esc(diskIoText(h.disk_read_mbps, h.disk_write_mbps)) + "</span></b></span>");
     }
-    var tp = topProcText(h.processes);
-    if (tp !== "—") items.push('<span class="x-item">' + esc(t("top_process")) + ' <b><span data-field="topproc">' + esc(tp) + "</span></b></span>");
     if (h.agent_version) items.push('<span class="x-item">Agent <b>' + esc(h.agent_version) + "</b></span>");
     var cpuSpec = (h.cpu_cores ? h.cpu_cores + " / " : "") + (h.cpu_model || "");
     if (cpuSpec) items.push('<span class="x-item">' + esc(t("cpu_cores")) + " <b>" + esc(cpuSpec) + "</b></span>");
@@ -1466,7 +1470,6 @@
       setFieldAll(rows, "swap", sw);
     }
     setFieldAll(rows, "diskio", diskIoText(vals.disk_read_mbps, vals.disk_write_mbps));
-    setFieldAll(rows, "topproc", topProcText(h.processes));
   }
   function gridCard(agentId) {
     var grid = $("#hosts-grid");
@@ -1533,17 +1536,6 @@
         if (btn) { btn.disabled = false; btn.textContent = rangeAtFetch; }
         toast(e.message);
       });
-  }
-  // Top-process rows from the latest batch snapshot, rendered once per
-  // batch. Static: the detail page never slides them.
-  function procRows(row) {
-    var procs = (row && row.processes) || [];
-    if (!procs.length) return "<tr><td colspan='4' class='muted'>" + esc(t("na_processes")) + "</td></tr>";
-    return procs.map(function (p) {
-      return "<tr><td class='num'>" + p.pid + "</td><td>" + esc(p.name) + "</td>" +
-        "<td class='num'>" + fmtNum(p.cpu_pct) + "%</td>" +
-        "<td class='num'>" + fmtNum(p.mem_mb) + " MB</td></tr>";
-    }).join("");
   }
   // Server Info (§4): one card, four groups, label above value,
   // collapsed by default, expand via the header. Values are the
@@ -1661,9 +1653,6 @@
         '<section class="card"><h2>' + esc(t("mounts")) + "</h2>" + mountsTable(hist) + "</section>";
     } else if (detailTab === "misc") {
       charts = loadChart(hist, isWin) +
-        '<section class="card"><h2>' + esc(t("sec_proc")) + "</h2>" +
-        '<div class="table-wrap"><table><thead><tr><th class="num">' + esc(t("pid")) + "</th><th>" + esc(t("proc_name")) + "</th><th class='num'>" + esc(t("proc_cpu")) + "</th><th class='num'>" + esc(t("proc_mem")) + "</th></tr></thead>" +
-        "<tbody>" + procRows(row) + "</tbody></table></div></section>" +
         '<section class="card"><h2>' + esc(t("sec_uptime")) + "</h2>" +
         '<div class="kv">' +
         "<div><div class='k'>" + esc(t("uptime")) + "</div><div class='v'>" + fmtUptime(L.uptime_sec) + "</div></div>" +
@@ -1902,7 +1891,6 @@
     $("#mon-disk").checked = !!s.monitor_disk;
     $("#mon-net").checked = !!s.monitor_net;
     $("#mon-load").checked = !!s.monitor_load;
-    $("#mon-processes").checked = !!s.monitor_processes;
     var on = !!s.public_enabled;
     $("#public-toggle").checked = on;
     $("#public-link-wrap").style.display = on && s.public_url ? "" : "none";
@@ -2032,8 +2020,7 @@
         monitor_mem: $("#mon-mem").checked,
         monitor_disk: $("#mon-disk").checked,
         monitor_net: $("#mon-net").checked,
-        monitor_load: $("#mon-load").checked,
-        monitor_processes: $("#mon-processes").checked
+        monitor_load: $("#mon-load").checked
       }).then(function (s) { fillSystemSettings(s); toast(t("saved")); })
         .catch(function (e) { toast(e.message); });
     });

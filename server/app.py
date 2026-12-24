@@ -574,11 +574,8 @@ def report(agent_id: str, body: ReportBatch, request: Request,
                              mount=disk.mount, pct=disk.pct,
                              used_gb=disk.used_gb, total_gb=disk.total_gb))
         stored += 1
-    for proc in body.processes:
-        ts = body.points[-1].ts if body.points else now
-        db.add(ProcessPoint(tenant_id=tenant, host_id=host.id,
-                            batch_id=body.batch_id, ts=ts, pid=proc.pid,
-                            name=proc.name, cpu_pct=proc.cpu_pct, mem_mb=proc.mem_mb))
+    # body.processes ignored: Top-process feature removed 2026-12-24,
+    # old Agents still send it.
     host.last_report_at = now
     host.agent_version = body.agent_version or host.agent_version
     # Address this report came from: first X-Forwarded-For hop (our own
@@ -750,20 +747,6 @@ def list_hosts(db: Session = Depends(get_session),
     rows = []
     for host in hosts:
         batch_id, points = _latest_batch_points(db, tenant, host.id)
-        # Top processes of the latest batch (per-batch snapshot, not
-        # per-sample history): the detail page shows them as-is and
-        # refreshes only when a new batch arrives, never interpolates.
-        procs = []
-        if batch_id:
-            procs = [{"pid": p.pid, "name": p.name,
-                      "cpu_pct": p.cpu_pct, "mem_mb": p.mem_mb}
-                     for p in db.execute(
-                         select(ProcessPoint).where(
-                             ProcessPoint.tenant_id == tenant,
-                             ProcessPoint.host_id == host.id,
-                             ProcessPoint.batch_id == batch_id)
-                         .order_by(ProcessPoint.cpu_pct.desc())
-                     ).scalars().all()]
         # Latest scalars come from the last point of the latest batch,
         # so they always agree with the points being played back.
         latest = points[-1] if points else None
@@ -806,7 +789,6 @@ def list_hosts(db: Session = Depends(get_session),
             # playback. Empty when the host never reported.
             "batch_id": batch_id,
             "points": points,
-            "processes": procs,
             "last_report_at": _iso_utc(host.last_report_at),
             "deleted": host.deleted,
             "deleted_at": _iso_utc(host.deleted_at),

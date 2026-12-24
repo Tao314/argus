@@ -1,5 +1,6 @@
-"""T1: the latest batch's Top processes ride on the /api/hosts row,
-so the detail page can show (and interpolate) them."""
+"""Top-process feature removed 2026-12-24: old Agents still send
+processes; the report is accepted, the data is not stored, and
+/api/hosts rows carry no processes field."""
 import os
 import tempfile
 
@@ -37,7 +38,7 @@ def _auth():
 
 
 
-def test_hosts_row_carries_latest_batch_processes():
+def test_report_processes_ignored_and_not_returned():
     r = client.post("/api/hosts", json={"name": "vps-procs", "os": "Linux",
                                         "arch": "x86_64", "cpu_cores": 2,
                                         "mem_total_gb": 4.0, "metric_scope": "host"})
@@ -54,16 +55,18 @@ def test_hosts_row_carries_latest_batch_processes():
     assert r.status_code == 200, r.text
     rows = client.get("/api/hosts", headers=_auth()).json()["hosts"]
     row = [h for h in rows if h["agent_id"] == reg["agent_id"]][0]
-    assert [p["name"] for p in row["processes"]] == ["nginx", "init"]
-    assert row["processes"][0] == {"pid": 2, "name": "nginx",
-                                   "cpu_pct": 12.5, "mem_mb": 200.0}
+    assert "processes" not in row
+    from server.models import ProcessPoint
+    db = SessionLocal()
+    assert db.query(ProcessPoint).filter_by(batch_id="pr1").count() == 0
+    db.close()
 
 
-def test_hosts_row_processes_empty_before_first_report():
+def test_hosts_row_has_no_processes_field():
     r = client.post("/api/hosts", json={"name": "vps-procs-none", "os": "Linux",
                                         "arch": "x86_64", "cpu_cores": 2,
                                         "mem_total_gb": 4.0, "metric_scope": "host"})
     assert r.status_code == 201, r.text
     rows = client.get("/api/hosts", headers=_auth()).json()["hosts"]
     row = [h for h in rows if h["agent_id"] == r.json()["agent_id"]][0]
-    assert row["processes"] == []
+    assert "processes" not in row

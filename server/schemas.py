@@ -82,7 +82,9 @@ class ReportBatch(BaseModel):
     spool_backlog: int = 0
     host_info: HostInfo | None = None
     points: list[MetricSample] = Field(default_factory=list, max_length=120)
-    processes: list[ProcessSample] = Field(default_factory=list, max_length=10)
+    # Top-process feature removed 2026-12-24: old Agents still send
+    # processes; accept and ignore whatever shape it has.
+    processes: object = None
 
 
 class SendCodeRequest(BaseModel):

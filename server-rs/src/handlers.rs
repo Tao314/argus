@@ -983,7 +983,7 @@ pub async fn report(
     let restart_count = opt_int(&m, "restart_count", 0)?;
     let upgrade_status = opt_str(&m, "upgrade_status", "")?;
     let spool_backlog = opt_int(&m, "spool_backlog", 0)?;
-    // points (<=120) / processes (<=10), pydantic-validated.
+    // points (<=120), pydantic-validated.
     let points_raw = match m.get("points") {
         None => Vec::new(),
         Some(Value::Array(a)) => {
@@ -994,16 +994,8 @@ pub async fn report(
         }
         Some(other) => return Err(ApiErr::validation("points", "Input should be a valid list", other.clone())),
     };
-    let processes_raw = match m.get("processes") {
-        None => Vec::new(),
-        Some(Value::Array(a)) => {
-            if a.len() > 10 {
-                return Err(ApiErr::validation("processes", "List should have at most 10 items", json!(a.len())));
-            }
-            a.clone()
-        }
-        Some(other) => return Err(ApiErr::validation("processes", "Input should be a valid list", other.clone())),
-    };
+    // processes: Top-process feature removed 2026-12-24; old Agents
+    // still send it, the field is ignored entirely.
     let mut points: Vec<PointSample> = Vec::with_capacity(points_raw.len());
     for p in &points_raw {
         let pm = match p {
@@ -1052,19 +1044,6 @@ pub async fn report(
             uptime_sec,
             disks,
         });
-    }
-    let mut processes: Vec<(i64, String, f64, f64)> = Vec::new();
-    for p in &processes_raw {
-        let pm = match p {
-            Value::Object(o) => o,
-            other => return Err(ApiErr::validation("processes", "Input should be a valid dictionary", other.clone())),
-        };
-        processes.push((
-            req_int(pm, "pid")?,
-            req_str(pm, "name", 0, usize::MAX)?,
-            opt_float(pm, "cpu_pct", 0.0)?,
-            opt_float(pm, "mem_mb", 0.0)?,
-        ));
     }
     // host_info (optional, all fields optional)
     let host_info = match m.get("host_info") {
@@ -1174,15 +1153,6 @@ pub async fn report(
                 .map_err(|e| err(500, &e.to_string()))?;
             }
             stored += 1;
-        }
-        let proc_ts = points.last().map(|p| p.ts_db.clone()).unwrap_or_else(|| now_db.clone());
-        for (pid, name, cpu_pct, mem_mb) in &processes {
-            tx.execute(
-                "INSERT INTO process_points (tenant_id, host_id, batch_id, ts, pid, name, cpu_pct, mem_mb)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-                params![tenant, host.id, batch_id, proc_ts, pid, name, cpu_pct, mem_mb],
-            )
-            .map_err(|e| err(500, &e.to_string()))?;
         }
         // Host row updates (static facts keep old values when empty).
         let xff = h.get("x-forwarded-for").cloned().unwrap_or_default();
@@ -1393,25 +1363,6 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
     let mut rows: Vec<Value> = Vec::with_capacity(hosts.len());
     for host in &hosts {
         let (batch_id, points) = latest_batch_points(conn, tenant, host.id);
-        let mut procs: Vec<Value> = Vec::new();
-        if let Some(bid) = &batch_id {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT pid, name, cpu_pct, mem_mb FROM process_points
-                 WHERE tenant_id=?1 AND host_id=?2 AND batch_id=?3
-                 ORDER BY cpu_pct DESC",
-            ) {
-                if let Ok(it) = stmt.query_map(params![tenant, host.id, bid], |r| {
-                    Ok(json!({
-                        "pid": r.get::<_, i64>(0)?,
-                        "name": r.get::<_, String>(1)?,
-                        "cpu_pct": r.get::<_, f64>(2)?,
-                        "mem_mb": r.get::<_, f64>(3)?,
-                    }))
-                }) {
-                    procs = it.flatten().collect();
-                }
-            }
-        }
         let latest = points.last().cloned().unwrap_or(Value::Null);
         let getf = |k: &str| latest.get(k).and_then(|v| v.as_f64());
         let status = status::compute_status(
@@ -1449,7 +1400,6 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
             "disk_total_gb": latest.get("disk_total_gb").cloned().unwrap_or(Value::Null),
             "batch_id": batch_id,
             "points": points,
-            "processes": procs,
             "last_report_at": iso_utc(&host.last_report_at),
             "deleted": host.deleted,
             "deleted_at": iso_utc(&host.deleted_at),
