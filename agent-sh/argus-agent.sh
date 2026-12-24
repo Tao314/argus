@@ -22,20 +22,38 @@
 #   spool_dir=/var/lib/argus-agent/spool
 #   disk_interval_sec=600   (optional; df cache seconds, default 600)
 #
+# Manual diagnosis: argus-agent.sh --check (or --verbose) prints each
+# step (config, dependencies, centre connectivity, collect, report
+# with HTTP status) and exits non-zero on failure. Cron runs stay
+# silent and only append failures to $STATE_DIR/agent.log.
+#
 # Auto-update: report response carries sh_agent_version +
 # sh_agent_sha256; a newer script is downloaded from $centre/agent.sh,
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.3"
+ARGUS_AGENT_SH_VERSION="0.2.4"
 
+VERBOSE=0
 case "${1:-}" in
     --version) echo "argus-agent-sh $ARGUS_AGENT_SH_VERSION"; exit 0 ;;
     --selftest) exit 0 ;;
+    --check|--verbose) VERBOSE=1 ;;
+    "") ;;
+    *) echo "用法: argus-agent.sh [--check|--verbose|--version]" >&2; exit 2 ;;
 esac
+say() { [ "$VERBOSE" -eq 1 ] && printf '%s\n' "$*"; return 0; }
 
 CONFIG="${ARGUS_AGENT_CONFIG:-/etc/argus-agent/config}"
-[ -f "$CONFIG" ] || exit 1
+if [ ! -f "$CONFIG" ]; then
+    say "✗ 配置文件不存在: $CONFIG（未安装或路径不对；可用 ARGUS_AGENT_CONFIG 指定）"
+    exit 1
+fi
+if [ ! -r "$CONFIG" ]; then
+    say "✗ 配置文件不可读: $CONFIG（检查权限，应为属主可读 600）"
+    exit 1
+fi
+say "✓ 配置可读: $CONFIG"
 
 CENTRE=""; AGENT_ID=""; TOKEN=""; STATE_DIR=""; SPOOL_DIR=""; DISK_INTERVAL=600
 while IFS='=' read -r k v; do
@@ -48,12 +66,19 @@ while IFS='=' read -r k v; do
         disk_interval_sec) DISK_INTERVAL="$v" ;;
     esac
 done < "$CONFIG"
-[ -n "$CENTRE" ] && [ -n "$AGENT_ID" ] && [ -n "$TOKEN" ] || exit 1
+if [ -z "$CENTRE" ] || [ -z "$AGENT_ID" ] || [ -z "$TOKEN" ]; then
+    say "✗ 配置不完整: centre_url/agent_id/token 有空项（$CONFIG），请重新运行安装命令"
+    exit 1
+fi
+say "✓ 配置完整: centre=$CENTRE agent_id=$AGENT_ID"
 CENTRE="${CENTRE%/}"
 STATE_DIR="${STATE_DIR:-/var/lib/argus-agent}"
 SPOOL_DIR="${SPOOL_DIR:-$STATE_DIR/spool}"
 case "$DISK_INTERVAL" in *[!0-9]*|"") DISK_INTERVAL=600 ;; esac
-mkdir -p "$STATE_DIR" "$SPOOL_DIR" 2>/dev/null || exit 1
+if ! mkdir -p "$STATE_DIR" "$SPOOL_DIR" 2>/dev/null; then
+    say "✗ 状态目录建不了: $STATE_DIR（检查权限/磁盘是否满）"
+    exit 1
+fi
 
 SELF="$0"
 case "$SELF" in
@@ -70,6 +95,22 @@ log() {
             && mv "$STATE_DIR/agent.log.tmp" "$STATE_DIR/agent.log" 2>/dev/null
     fi
 }
+
+# Early-crash guard: any non-zero exit is recorded with its code
+# (and line number where the shell provides one).
+LOCK=""
+on_exit() {
+    rc=$?
+    [ -n "$LOCK" ] && rm -rf "$LOCK"
+    if [ "$rc" -ne 0 ]; then
+        log "exit rc=$rc line=${LINENO:-unknown} verbose=$VERBOSE"
+        say "✗ 运行失败（退出码 $rc），详情见 $STATE_DIR/agent.log"
+    fi
+    exit "$rc"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 NOW=$(date +%s)
 
@@ -106,37 +147,91 @@ if ! mkdir "$LOCK" 2>/dev/null; then
         rm -rf "$LOCK"
         mkdir "$LOCK" 2>/dev/null || exit 0
     else
+        say "提示: 上一轮还在运行（锁未释放），本轮跳过"
         exit 0
     fi
 fi
 echo "$NOW" > "$LOCK/ts"
-trap 'rm -rf "$LOCK"' EXIT INT TERM
 
 # --- HTTP helpers (curl first, wget fallback) ------------------------
-http_post() { # $1=url $2=body-file $3=response-file
-    if command -v curl >/dev/null 2>&1; then
-        curl -fsS -m 20 -o "$3" -X POST \
-            -H "Content-Type: application/json" \
-            -H "X-Agent-Token: $TOKEN" \
-            --data-binary "@$2" "$1" 2>/dev/null
-    elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$3" \
-            --header="Content-Type: application/json" \
-            --header="X-Agent-Token: $TOKEN" \
-            --post-file="$2" "$1" 2>/dev/null
-    else
-        return 1
-    fi
+# HTTP_CODE / HTTP_RC / HTTP_ERR describe the last request so --check
+# and agent.log can say WHY it failed, not just that it failed.
+HTTP_CODE=0; HTTP_RC=0; HTTP_ERR=""; LAST_FAIL=""
+http_tool() {
+    if command -v curl >/dev/null 2>&1; then echo curl
+    elif command -v wget >/dev/null 2>&1; then echo wget
+    else echo none; fi
 }
-
-http_get() { # $1=url $2=out-file
+http_run() { # $1=method $2=url $3=body-file-or-empty $4=out-file
+    errf="$STATE_DIR/.http.err.$$"
+    HTTP_CODE=0; HTTP_RC=0; HTTP_ERR=""
     if command -v curl >/dev/null 2>&1; then
-        curl -fsS -m 20 -o "$2" "$1" 2>/dev/null
+        if [ "$1" = POST ]; then
+            HTTP_CODE=$(curl -sS -m 20 -o "$4" -w '%{http_code}' -X POST \
+                -H "Content-Type: application/json" \
+                -H "X-Agent-Token: $TOKEN" \
+                --data-binary "@$3" "$2" 2>"$errf")
+        else
+            HTTP_CODE=$(curl -sS -m 20 -o "$4" -w '%{http_code}' "$2" 2>"$errf")
+        fi
+        HTTP_RC=$?
     elif command -v wget >/dev/null 2>&1; then
-        wget -q -T 20 -O "$2" "$1" 2>/dev/null
+        if [ "$1" = POST ]; then
+            wget -q -T 20 -O "$4" \
+                --header="Content-Type: application/json" \
+                --header="X-Agent-Token: $TOKEN" \
+                --post-file="$3" "$2" 2>"$errf"
+        else
+            wget -q -T 20 -O "$4" "$2" 2>"$errf"
+        fi
+        HTTP_RC=$?
+        # BusyBox wget exposes no status code; classify by exit code.
+        HTTP_CODE=0
     else
-        return 1
+        HTTP_RC=127; HTTP_ERR="no curl or wget"
     fi
+    [ -f "$errf" ] && HTTP_ERR=$(head -n 3 "$errf" 2>/dev/null)
+    rm -f "$errf"
+    case "$HTTP_CODE" in ''|*[!0-9]*) HTTP_CODE=0 ;; esac
+    if [ "$HTTP_RC" -eq 0 ] && { [ "$HTTP_CODE" -eq 0 ] || { [ "$HTTP_CODE" -ge 200 ] && [ "$HTTP_CODE" -lt 300 ]; }; }; then
+        return 0
+    fi
+    LAST_FAIL=$(classify_http)
+    return 1
+}
+http_post() { http_run POST "$1" "$2" "$3"; }
+http_get() { http_run GET "$1" "" "$2"; }
+
+# Human-readable reason for the last HTTP failure + next step.
+classify_http() {
+    case "$HTTP_CODE" in
+        401) echo "HTTP 401 令牌被拒：一次性码已用过/已失效或长期令牌被吊销，请在中心页面重新生成安装命令再装一次"; return ;;
+        403) echo "HTTP 403 被中心拒绝：检查 agent_id 是否属于该中心、机器是否已被删除"; return ;;
+        404) echo "HTTP 404 中心无此机器/路径：agent_id 不存在或中心地址不对（当前 $CENTRE）"; return ;;
+        5*)  echo "HTTP $HTTP_CODE 中心服务端错误：稍后重试，持续出现查中心日志"; return ;;
+        4*)  echo "HTTP $HTTP_CODE 请求被拒：检查配置与中心地址（当前 $CENTRE）"; return ;;
+    esac
+    case "$HTTP_ERR" in
+        *[Cc]ertificate*|*SSL*|*TLS*|*ssl*|*tls*)
+            echo "TLS/证书校验失败（$HTTP_ERR）：本机 CA 包太旧或系统时间不对，先校时/更新 ca-certificates，不要关校验"; return ;;
+        *[Rr]esolv*|*"Could not resolve"*|*"Name or service"*)
+            echo "DNS 解析失败（$HTTP_ERR）：检查本机 DNS 与中心域名拼写"; return ;;
+        *[Tt]imed*out*|*timeout*)
+            echo "连接超时（$HTTP_ERR）：检查网络/防火墙/代理，中心是否可达"; return ;;
+        *[Rr]efused*|*[Cc]onnect*)
+            echo "连接失败（$HTTP_ERR）：中心未启动、端口不通或防火墙拦截"; return ;;
+    esac
+    case "$HTTP_RC" in
+        6)  echo "DNS 解析失败（curl 6）：检查本机 DNS 与中心域名拼写"; return ;;
+        7)  echo "连接失败（curl 7）：中心未启动、端口不通或防火墙拦截"; return ;;
+        28) echo "连接超时（curl 28）：检查网络/防火墙/代理"; return ;;
+        35|51|58|59|60|77|83) echo "TLS/证书校验失败（curl $HTTP_RC）：本机 CA 包太旧或系统时间不对，先校时/更新 ca-certificates，不要关校验"; return ;;
+        5)  echo "TLS/证书校验失败（wget 5）：本机 CA 包太旧或系统时间不对，先校时/更新 ca-certificates，不要关校验"; return ;;
+        4)  echo "网络失败（wget 4）：DNS/连接/超时，检查网络与中心地址"; return ;;
+        8)  echo "中心拒绝请求（wget 8，无状态码）：多为 401 令牌失效或 404 机器不存在，请在中心页面重新生成安装命令"; return ;;
+        127) echo "缺依赖：没有 curl 也没有 wget，请先安装其一"; return ;;
+    esac
+    echo "请求失败 rc=$HTTP_RC http=$HTTP_CODE ${HTTP_ERR}"
 }
 
 json_str() { # $1=file $2=key -> value or empty
@@ -229,10 +324,12 @@ self_delete() {
 send_payload() {
     resp="$STATE_DIR/.resp.$$"
     if http_post "$CENTRE/api/hosts/$AGENT_ID/report" "$1" "$resp"; then
+        say "✓ 上报成功（HTTP $HTTP_CODE）"
         date +%s > "$STATE_DIR/last_ok"
         issued=$(json_str "$resp" agent_token)
         if [ -n "$issued" ] && [ "$issued" != "$TOKEN" ]; then
             save_token "$issued"
+            say "✓ 一次性码已兑换为长期令牌并写回配置"
         fi
         action=$(json_str "$resp" action)
         if [ "$action" = "delete" ]; then
@@ -243,9 +340,34 @@ send_payload() {
         rm -f "$resp"
         return 0
     fi
+    say "✗ 上报失败: $LAST_FAIL"
+    log "report failed: $LAST_FAIL"
     rm -f "$resp"
     return 1
 }
+
+# --- --check preflight: dependencies + centre connectivity ----------
+if [ "$VERBOSE" -eq 1 ]; then
+    tool=$(http_tool)
+    if [ "$tool" = none ]; then
+        say "✗ 依赖缺失: 没有 curl 也没有 wget，请先安装其一"
+    else
+        say "✓ HTTP 工具: $tool"
+    fi
+    if command -v sha256sum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1; then
+        say "✓ 校验工具: sha256sum/openssl 可用（自动更新校验）"
+    else
+        say "⚠ 缺 sha256sum 与 openssl：自动更新将无法校验（上报不受影响）"
+    fi
+    command -v awk >/dev/null 2>&1 && say "✓ awk 可用" || say "✗ 缺 awk：采集无法工作，请安装 awk/busybox"
+    command -v df >/dev/null 2>&1 && say "✓ df 可用" || say "⚠ 缺 df：磁盘使用率将为空"
+    if http_get "$CENTRE/health" "$STATE_DIR/.health.$$"; then
+        say "✓ 中心连通（DNS/TCP/TLS 正常，HTTP $HTTP_CODE）: $CENTRE"
+    else
+        say "✗ 中心连通失败: $LAST_FAIL"
+    fi
+    rm -f "$STATE_DIR/.health.$$"
+fi
 
 # --- flush spooled payloads first (oldest first, bounded) ------------
 spool_count=0
@@ -521,8 +643,10 @@ cat > "$PAYLOAD" <<EOF
 {"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"linux","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"disks":$DISKS_JSON}]}
 EOF
 
+say "✓ 采集完成: CPU ${cpu_pct}% 内存 ${mem_pct}% Load $load1/$load5/$load15 网络 ↓${net_rx_mbps} ↑${net_tx_mbps} Mbps"
 if send_payload "$PAYLOAD"; then
     rm -f "$PAYLOAD"
+    say "自检通过：配置、采集、上报均正常。"
 else
     # spool for retry, bounded to ~2h of points (240 at 30s)
     mv "$PAYLOAD" "$SPOOL_DIR/$NOW-$$.json" 2>/dev/null || rm -f "$PAYLOAD"
@@ -538,6 +662,8 @@ else
         done
         count=$((count - 1))
     done
-    log "report failed, spooled (backlog $count)"
+    log "report failed, spooled (backlog $count): $LAST_FAIL"
+    say "✗ 本轮未上报成功，数据已存 spool 待补报（积压 $count）。原因: $LAST_FAIL"
+    [ "$VERBOSE" -eq 1 ] && exit 1
 fi
 exit 0
