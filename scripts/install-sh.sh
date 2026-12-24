@@ -15,6 +15,7 @@
 #   ARGUS_DATA_DIR      state/spool dir    (default /var/lib/argus-agent)
 #   ARGUS_SKIP_CRON=1   do not touch crontab (caller manages cron)
 #   ARGUS_AGENT_SCRIPT  local agent script file instead of download
+#   ARGUS_DISK_INTERVAL_SEC  cache df result N seconds (NAS spin-down)
 set -eu
 
 CENTRE="${ARGUS_CENTRE_URL:-}"
@@ -98,11 +99,14 @@ token=$TOKEN
 state_dir=$DATA_DIR
 spool_dir=$DATA_DIR/spool
 EOF
+if [ -n "${ARGUS_DISK_INTERVAL_SEC:-}" ]; then
+    echo "disk_interval_sec=$ARGUS_DISK_INTERVAL_SEC" >> "$CONFIG"
+fi
 chmod 600 "$CONFIG"
 
 # Cron: two entries offset by 30s. The env var pins the config path so
 # non-default locations (e.g. Unraid /boot/config/argus) keep working.
-CRON_CMD="ARGUS_AGENT_CONFIG=$CONFIG $AGENT"
+CRON_CMD="ARGUS_AGENT_CONFIG=$CONFIG sh $AGENT"
 if [ "${ARGUS_SKIP_CRON:-}" = "1" ]; then
     echo "提示：ARGUS_SKIP_CRON=1，未修改 crontab；请自行添加两条错开 30 秒的 cron："
     echo "  * * * * * $CRON_CMD >/dev/null 2>&1 # argus-agent"
@@ -119,7 +123,7 @@ else
 fi
 
 echo "立即运行一次并验证上报..."
-ARGUS_AGENT_CONFIG="$CONFIG" "$AGENT" || true
+ARGUS_AGENT_CONFIG="$CONFIG" sh "$AGENT" || true
 for i in 1 2 3 4 5 6; do
     if http_get "$CENTRE/api/hosts/$AGENT_ID/status" "$TMP.ver" 2>/dev/null \
         && grep -q '"last_report_at": *"[0-9]' "$TMP.ver"; then
@@ -127,7 +131,7 @@ for i in 1 2 3 4 5 6; do
         exit 0
     fi
     sleep 5
-    ARGUS_AGENT_CONFIG="$CONFIG" "$AGENT" || true
+    ARGUS_AGENT_CONFIG="$CONFIG" sh "$AGENT" || true
 done
 echo "警告：未在中心端看到上报，请检查日志 $DATA_DIR/agent.log 与中心地址 $CENTRE 是否可达。" >&2
 exit 1

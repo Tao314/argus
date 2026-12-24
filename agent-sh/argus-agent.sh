@@ -20,13 +20,14 @@
 #   token=xxx            (one-time bootstrap first, then persistent)
 #   state_dir=/var/lib/argus-agent
 #   spool_dir=/var/lib/argus-agent/spool
+#   disk_interval_sec=600   (optional; cache df result, NAS spin-down)
 #
 # Auto-update: report response carries sh_agent_version +
 # sh_agent_sha256; a newer script is downloaded from $centre/agent.sh,
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.0"
+ARGUS_AGENT_SH_VERSION="0.2.1"
 
 case "${1:-}" in
     --version) echo "argus-agent-sh $ARGUS_AGENT_SH_VERSION"; exit 0 ;;
@@ -36,7 +37,7 @@ esac
 CONFIG="${ARGUS_AGENT_CONFIG:-/etc/argus-agent/config}"
 [ -f "$CONFIG" ] || exit 1
 
-CENTRE=""; AGENT_ID=""; TOKEN=""; STATE_DIR=""; SPOOL_DIR=""
+CENTRE=""; AGENT_ID=""; TOKEN=""; STATE_DIR=""; SPOOL_DIR=""; DISK_INTERVAL=0
 while IFS='=' read -r k v; do
     case "$k" in
         centre_url) CENTRE="$v" ;;
@@ -44,12 +45,14 @@ while IFS='=' read -r k v; do
         token) TOKEN="$v" ;;
         state_dir) STATE_DIR="$v" ;;
         spool_dir) SPOOL_DIR="$v" ;;
+        disk_interval_sec) DISK_INTERVAL="$v" ;;
     esac
 done < "$CONFIG"
 [ -n "$CENTRE" ] && [ -n "$AGENT_ID" ] && [ -n "$TOKEN" ] || exit 1
 CENTRE="${CENTRE%/}"
 STATE_DIR="${STATE_DIR:-/var/lib/argus-agent}"
 SPOOL_DIR="${SPOOL_DIR:-$STATE_DIR/spool}"
+case "$DISK_INTERVAL" in *[!0-9]*|"") DISK_INTERVAL=0 ;; esac
 mkdir -p "$STATE_DIR" "$SPOOL_DIR" 2>/dev/null || exit 1
 
 SELF="$0"
@@ -427,6 +430,18 @@ eval "$(printf '%s\n' "$COLLECTED" | grep -E '^(cpu_pct|cpu_user_pct|cpu_system_
 # df -P -k: filesystem 1024-blocks used available capacity mount.
 # Exclude pseudo filesystems and snap mounts, dedupe by device
 # (bind mounts), keep the shortest mount path per device.
+# disk_interval_sec>0 caches the result in state_dir: on NAS boxes
+# (Unraid) df can wake spun-down array disks, so usage is refreshed
+# at most once per interval (e.g. 600s) and reused between runs.
+DISKS_JSON=""
+if [ "$DISK_INTERVAL" -gt 0 ] && [ -f "$STATE_DIR/disks.cache" ] && [ -f "$STATE_DIR/disks.ts" ]; then
+    disk_ts=$(cat "$STATE_DIR/disks.ts" 2>/dev/null || echo 0)
+    case "$disk_ts" in *[!0-9]*|"") disk_ts=0 ;; esac
+    if [ $((NOW - disk_ts)) -lt "$DISK_INTERVAL" ]; then
+        DISKS_JSON=$(cat "$STATE_DIR/disks.cache" 2>/dev/null)
+    fi
+fi
+if [ -z "$DISKS_JSON" ]; then
 DISKS_JSON=$(df -P -k 2>/dev/null | tail -n +2 | while read -r dev total used avail cap mount; do
     [ -d "$mount" ] && printf '%s %s %s %s %s %s\n' "$dev" "$total" "$used" "$avail" "$cap" "$mount"
 done | awk '
@@ -456,6 +471,11 @@ done | awk '
     }
 ')
 [ -n "$DISKS_JSON" ] || DISKS_JSON="[]"
+if [ "$DISK_INTERVAL" -gt 0 ]; then
+    printf '%s' "$DISKS_JSON" > "$STATE_DIR/disks.cache" 2>/dev/null
+    echo "$NOW" > "$STATE_DIR/disks.ts" 2>/dev/null
+fi
+fi
 
 # --- host info ---------------------------------------------------------
 HOSTNAME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo "")
