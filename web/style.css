@@ -170,10 +170,12 @@ a { color: var(--primary-text); }
 .sc-ico { font-style: normal; font-weight: 700; }
 .sc-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sc-total { color: var(--primary); }
-.sc-ok { color: var(--ok); }
-.sc-warn { color: var(--warn); }
-.sc-crit { color: var(--crit); }
-.sc-off { color: var(--off); }
+/* Stat-card colors match the bars below (same Bootstrap values,
+ * Tristan 2026-12-25): green/yellow/red/grey. */
+.sc-ok { color: #449d44; }
+.sc-warn { color: #ec971f; }
+.sc-crit { color: #c9302c; }
+.sc-off { color: #7b8794; }
 .sc-num { display: block; font-size: 28px; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
 .hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
 .hosts-head h2 { margin: 0; }
