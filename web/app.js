@@ -544,7 +544,7 @@
       '<th class="col-desk">' + esc(t("th_load")) + "</th>" +
       "<th>" + esc(t("th_net")) + "</th>" +
       '<th class="col-desk">' + esc(t("th_traffic")) + "</th>" +
-      "<th>CPU</th><th>" + esc(t("memory")) + "</th>" +
+      '<th>CPU</th><th class="col-desk">' + esc(t("memory")) + "</th>" +
       '<th class="col-desk">' + esc(t("th_disk")) + "</th></tr></thead>";
     var rows = hosts.map(function (h) {
       var off = h.status === "Offline";
@@ -561,7 +561,7 @@
         '<td class="td-net"><span data-field="tnet">' + esc(off ? "—" : netRateText(h.net_rx_mbps, h.net_tx_mbps)) + "</span></td>" +
         '<td class="col-desk td-net">' + esc(trafficText(h)) + "</td>" +
         "<td>" + pctCell("cpu", off ? null : h.cpu_pct, h.status) + "</td>" +
-        "<td>" + pctCell("mem", off ? null : h.mem_pct, h.status) + "</td>" +
+        '<td class="col-desk">' + pctCell("mem", off ? null : h.mem_pct, h.status) + "</td>" +
         '<td class="col-desk">' + pctCell("disk", off ? null : h.disk_pct, h.status) + "</td></tr>";
     }).join("");
     return '<div class="card overview-table-wrap"><table class="overview-table">' +
