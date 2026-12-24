@@ -881,7 +881,7 @@
   // ou[k] mean-reverts to 0 with rate OU_THETA; diffusion is sized
   // so its stationary std is σ at any frame rate. Clamped to 20% of
   // max(|segment diff|, σ): never a fake spike.
-  var OU_THETA = 0.3;
+  var OU_THETA = 0.5;
   // Sparse-mode wobble scale per metric: CPU/network visibly alive,
   // memory/disk/load only a smooth small drift. Sigma itself comes
   // from the metric's recent real points and the cap below bounds it.
@@ -1017,9 +1017,11 @@
     var f = span > 0 ? Math.max(0, Math.min(1, (t - ts[i]) / span)) : 1;
     var out = Object.assign({}, h);
     // Catmull-Rom through bracketing points (exact at real points)
-    // + light OU wobble: sigma from recent real points, restrained
-    // scale, faded to zero at segment ends, capped -- alive like
-    // real sampling, never dancing (Tristan 2026-12-24).
+    // + OU wobble, enlarged (Tristan 2026-12-24: restrained wobble
+    // still looked fake): sigma from recent real points with a
+    // per-metric floor so even stable hosts visibly breathe, scale
+    // above the original full value, faded to zero at segment ends,
+    // capped at 40% -- alive like real 1 s sampling.
     var pm1 = pts[i - 1] || pts[i], p2 = pts[i + 2] || pts[i + 1];
     var sig = batchSigma(pts);
     if (!h._ou) h._ou = {};
@@ -1030,12 +1032,15 @@
       var a = pts[i][k], b = pts[i + 1][k];
       if (a == null || b == null) { out[k] = f < 1 ? a : b; return; }
       var v = catmullRom(pm1[k], a, b, p2[k], f);
-      var scale = (SPARSE_NOISE_SCALE[k] || 0.3) * 0.5;
-      var sigma = (sig[k] || 0) * scale;
+      var scale = (SPARSE_NOISE_SCALE[k] || 0.3) * 1.6;
+      var floor = { cpu_pct: 1.5, mem_pct: 0.4, disk_pct: 0.1,
+        swap_pct: 0.2, load1: 0.05 }[k] || 0;
+      var base = Math.max(sig[k] || 0, floor);
+      var sigma = base * scale;
       if (sigma > 0 && fade > 0) {
         var ou = h._ou[k] || 0;
         ou += -OU_THETA * ou * dt + sigma * Math.sqrt(2 * OU_THETA * dt) * randn();
-        var cap = 0.15 * Math.max(Math.abs(b - a), sig[k] || 0);
+        var cap = 0.4 * Math.max(Math.abs(b - a), base);
         ou = Math.max(-cap, Math.min(cap, ou));
         h._ou[k] = ou;
         v += ou * fade;
