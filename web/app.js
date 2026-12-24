@@ -633,7 +633,11 @@
   }
   function renderOverview(hosts, deletedView) {
     var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
-    hosts.forEach(function (h) { if (counts[h.status] !== undefined) counts[h.status] += 1; });
+    // Classify by worst metric (Tristan 2026-12-25): any red (>=90)
+    // = Abnormal, else any yellow (>=60) = Warning, all green =
+    // Normal, Offline separate. Same liveStatus as the card colors,
+    // not the server status field.
+    hosts.forEach(function (h) { counts[liveStatus(h, h.status)] += 1; });
     $("#stat-total").textContent = hosts.length;
     $("#stat-normal").textContent = counts.Normal;
     $("#stat-warning").textContent = counts.Warning;
