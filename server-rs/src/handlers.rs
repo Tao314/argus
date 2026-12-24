@@ -426,8 +426,11 @@ fn last_report_unix(host: &Host) -> Option<i64> {
         .map(|(s, _)| s)
 }
 
-/// Points of the host's latest received batch, oldest first (<=12),
-/// for the overview/public 1 s playback. Mirrors _latest_batch_points.
+/// The host's most recent real points, oldest first (<=12), for the
+/// overview/public 1 s playback. Dense batch agents (12 points per
+/// batch) see exactly their latest batch; sparse single-point agents
+/// (sh client, one point per report) get the last 12 points across
+/// batches so the frontend can delayed-interpolate between them.
 fn latest_batch_points(conn: &Connection, tenant: &str, host_id: i64) -> (Option<String>, Vec<Value>) {
     let batch_id: Option<String> = conn
         .query_row(
@@ -445,13 +448,13 @@ fn latest_batch_points(conn: &Connection, tenant: &str, host_id: i64) -> (Option
         "SELECT ts, cpu_pct, mem_pct, disk_pct, disk_mount, net_rx_mbps, net_tx_mbps,
                 load1, load5, load15, uptime_sec, swap_pct, disk_read_mbps,
                 disk_write_mbps, disk_total_gb
-         FROM metric_points WHERE tenant_id=?1 AND host_id=?2 AND batch_id=?3
-         ORDER BY ts ASC, id ASC LIMIT 12",
+         FROM metric_points WHERE tenant_id=?1 AND host_id=?2
+         ORDER BY ts DESC, id DESC LIMIT 12",
     ) {
         Ok(s) => s,
         Err(_) => return (Some(batch_id), Vec::new()),
     };
-    let rows = stmt.query_map(params![tenant, host_id, batch_id], |r| {
+    let rows = stmt.query_map(params![tenant, host_id], |r| {
         let ts: String = r.get(0)?;
         Ok(json!({
             "ts": timeutil::db_to_iso_utc(&ts),
@@ -471,10 +474,11 @@ fn latest_batch_points(conn: &Connection, tenant: &str, host_id: i64) -> (Option
             "disk_total_gb": r.get::<_, Option<f64>>(14)?,
         }))
     });
-    let points = match rows {
+    let mut points: Vec<Value> = match rows {
         Ok(it) => it.flatten().collect(),
         Err(_) => Vec::new(),
     };
+    points.reverse();
     (Some(batch_id), points)
 }
 

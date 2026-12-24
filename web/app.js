@@ -798,8 +798,62 @@
     var pt = interpPoint(pm1, st.points[st.idx], st.points[st.idx + 1], p2, frac);
     return applyNoise(st, pt, st.points[st.idx], st.points[st.idx + 1]);
   }
+
+  // Sparse hosts (sh client: one point per 30 s report) have no batch
+  // segment to play back. They use delayed interpolation instead:
+  // the display clock runs one segment (last point gap, ~30 s)
+  // behind real time, so the value shown is always between the last
+  // two real points, moving every second and passing exactly through
+  // each real point. Never extrapolates past the latest point; if a
+  // report is late the display holds the latest real value.
+  // clockOffsetMs (agent ts minus centre receipt time) keeps the
+  // display aligned even if the agent clock skews from the browser.
+  function pointMs(p) { var t = Date.parse(p.ts); return isNaN(t) ? null : t; }
+  function isSparse(pts) {
+    if (pts.length < 2) return pts.length === 1;
+    var gaps = [];
+    for (var i = 1; i < pts.length; i++) {
+      var a = pointMs(pts[i - 1]), b = pointMs(pts[i]);
+      if (a != null && b != null && b > a) gaps.push(b - a);
+    }
+    if (!gaps.length) return false;
+    gaps.sort(function (x, y) { return x - y; });
+    var median = gaps[Math.floor(gaps.length / 2)];
+    return median > sampleSec * 1500;
+  }
+  function sparsePoint(st) {
+    var pts = st.points, n = pts.length;
+    if (n < 2) return pts[0];
+    var tLast = pointMs(pts[n - 1]), tPrev = pointMs(pts[n - 2]);
+    if (tLast == null || tPrev == null) return pts[n - 1];
+    var gap = Math.min(300000, Math.max(5000, tLast - tPrev));
+    var target = Date.now() + (st.clockOffsetMs || 0) - gap;
+    if (target <= pointMs(pts[0])) return pts[0];
+    if (target >= tLast) return pts[n - 1];
+    var i = n - 2;
+    while (i > 0 && pointMs(pts[i]) > target) i--;
+    var t0 = pointMs(pts[i]), t1 = pointMs(pts[i + 1]);
+    if (t0 == null || t1 == null || t1 <= t0) return pts[i + 1];
+    var frac = (target - t0) / (t1 - t0);
+    if (frac <= 0) return pts[i];
+    if (frac >= 1) return pts[i + 1];
+    var pm1 = pts[i - 1] || pts[i];
+    var p2 = pts[i + 2] || pts[i + 1];
+    var pt = interpPoint(pm1, pts[i], pts[i + 1], p2, frac);
+    // Wobble fades to zero at segment boundaries so the display
+    // passes exactly through each real point.
+    var noisy = applyNoise(st, Object.assign({}, pt), pts[i], pts[i + 1]);
+    var fade = Math.sin(Math.PI * frac);
+    PLAY_METRICS.forEach(function (m) {
+      if (pt[m.k] != null && noisy[m.k] != null) {
+        pt[m.k] = pt[m.k] + (noisy[m.k] - pt[m.k]) * fade;
+      }
+    });
+    return pt;
+  }
   // Advance one 1 s step, then return the point to display.
   function advanceState(st) {
+    if (st.sparse) return sparsePoint(st);
     var n = st.points.length;
     if (st.idx < n - 1) {
       st.step += 1;
@@ -831,8 +885,22 @@
       }
       var pts = h.points || [];
       var st = playback[h.agent_id];
-      if (pts.length) {
-        if (!st || st.batchId !== h.batch_id) {
+      if (pts.length && isSparse(pts)) {
+        // Sparse single-point reports: delayed interpolation over the
+        // recent real points; refresh points/offset each poll without
+        // resetting the wobble, the display clock does the moving.
+        var tLast = pointMs(pts[pts.length - 1]);
+        var tRecv = Date.parse(h.last_report_at || "");
+        var offset = (tLast != null && !isNaN(tRecv))
+          ? Math.max(-120000, Math.min(120000, tLast - tRecv)) : 0;
+        if (!st || !st.sparse) {
+          st = playback[h.agent_id] = { sparse: true, points: pts, host: h, sigma: batchSigma(pts), ou: {}, clockOffsetMs: offset };
+        } else {
+          st.points = pts; st.host = h; st.sigma = batchSigma(pts); st.clockOffsetMs = offset;
+        }
+        paintValues(card, sparsePoint(st), h);
+      } else if (pts.length) {
+        if (!st || st.sparse || st.batchId !== h.batch_id) {
           st = playback[h.agent_id] = { batchId: h.batch_id, points: pts, idx: 0, step: 0, sampleSec: sampleSec, host: h, sigma: batchSigma(pts), ou: {} };
           paintValues(card, pts[0], h); // snap to the first real point
         } else {
