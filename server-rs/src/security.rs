@@ -233,7 +233,7 @@ pub fn public_centre_url(headers: Option<&Headers>) -> String {
 
 pub fn install_command(agent_id: &str, token: &str, headers: Option<&Headers>) -> String {
     let base = public_centre_url(headers);
-    format!("curl -fsSL {base}/install.sh | bash -s -- --centre {base} {agent_id} {token}")
+    format!("curl -fsSL {base}/install-sh.sh | sh -s -- --centre {base} {agent_id} {token}")
 }
 
 #[cfg(test)]
@@ -342,7 +342,7 @@ mod tests {
         let cmd = install_command("agt_test", "tok_test", Some(&h));
         assert_eq!(
             cmd,
-            "curl -fsSL https://argus.example.top/install.sh | bash -s -- \
+            "curl -fsSL https://argus.example.top/install-sh.sh | sh -s -- \
              --centre https://argus.example.top agt_test tok_test"
         );
         assert!(!cmd.contains("localhost"));
@@ -384,6 +384,6 @@ mod tests {
         let h = headers(&[("host", "127.0.0.1"), ("origin", "javascript:alert(1)")]);
         let cmd = install_command("agt_test", "tok_test", Some(&h));
         assert!(!cmd.contains("javascript"), "{cmd}");
-        assert!(cmd.contains("http://127.0.0.1:7000/install.sh"), "{cmd}");
+        assert!(cmd.contains("http://127.0.0.1:7000/install-sh.sh"), "{cmd}");
     }
 }

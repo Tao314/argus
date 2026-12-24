@@ -113,6 +113,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/public/{token}", get(handlers::public_page))
         .route("/", get(handlers::index))
         .route("/install.sh", get(handlers::install_sh))
+        .route("/install-sh.sh", get(handlers::install_sh_agent))
+        .route("/agent.sh", get(handlers::agent_sh))
+        .route("/api/agent-sh/version", get(handlers::api_agent_sh_version))
         .route("/install.ps1", get(handlers::install_ps1))
         // Static web/ fallback last, like the StaticFiles mount.
         .fallback(handlers::static_fallback)

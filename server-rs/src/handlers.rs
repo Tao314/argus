@@ -1062,6 +1062,7 @@ pub async fn report(
 
     let agent_token = h.get("x-agent-token").cloned().unwrap_or_default();
     let desired = version::desired_version_for(&agent_id, &agent_version, &state.version);
+    let (sh_ver, sh_sha) = sh_agent_info(&state.root);
 
     let mut conn = state.db.lock().unwrap();
     let host = get_host(&conn, &tenant, &agent_id)?;
@@ -1074,6 +1075,7 @@ pub async fn report(
         return json_ok(json!({
             "accepted": false, "duplicate": false, "points_stored": 0,
             "agent_token": issued, "desired_version": desired,
+            "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
             "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "delete",
         }));
@@ -1090,6 +1092,7 @@ pub async fn report(
         return json_ok(json!({
             "accepted": true, "duplicate": true, "points_stored": 0,
             "agent_token": issued, "desired_version": desired,
+            "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
             "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "none",
         }));
@@ -1217,6 +1220,7 @@ pub async fn report(
     json_ok(json!({
         "accepted": true, "duplicate": false, "points_stored": stored,
         "agent_token": issued, "desired_version": desired,
+        "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
         "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
         "action": "none",
     }))
@@ -1958,6 +1962,50 @@ pub async fn install_ps1(State(state): State<Arc<AppState>>) -> ApiResult {
         return Err(err(404, "install.ps1 not found"));
     }
     serve_file(&path, "text/plain; charset=utf-8", Some("install.ps1"))
+}
+
+/// sh agent script served by the centre itself: version parsed from
+/// the ARGUS_AGENT_SH_VERSION line, SHA-256 over the exact bytes.
+/// The sh agent auto-updates against these two values.
+pub fn sh_agent_info(root: &std::path::Path) -> (String, String) {
+    let path = root.join("agent-sh/argus-agent.sh");
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(_) => return (String::new(), String::new()),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut version = String::new();
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("ARGUS_AGENT_SH_VERSION=") {
+            version = rest.trim().trim_matches('"').to_string();
+            break;
+        }
+    }
+    (version, security::sha256_hex(&bytes))
+}
+
+pub async fn agent_sh(State(state): State<Arc<AppState>>) -> ApiResult {
+    let path = state.root.join("agent-sh/argus-agent.sh");
+    if !path.is_file() {
+        return Err(err(404, "agent.sh not found"));
+    }
+    serve_file(&path, "text/x-sh; charset=utf-8", Some("argus-agent.sh"))
+}
+
+pub async fn install_sh_agent(State(state): State<Arc<AppState>>) -> ApiResult {
+    let path = state.root.join("scripts/install-sh.sh");
+    if !path.is_file() {
+        return Err(err(404, "install-sh.sh not found"));
+    }
+    serve_file(&path, "text/x-sh; charset=utf-8", Some("install-sh.sh"))
+}
+
+pub async fn api_agent_sh_version(State(state): State<Arc<AppState>>) -> ApiResult {
+    let (version, sha256) = sh_agent_info(&state.root);
+    if version.is_empty() {
+        return Err(err(404, "agent.sh not found"));
+    }
+    json_ok(json!({"version": version, "sha256": sha256}))
 }
 
 fn static_content_type(path: &std::path::Path) -> &'static str {
