@@ -333,15 +333,15 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .overview-table th:nth-child(9) { width: 8%; }
 .overview-table th:nth-child(10) { width: 7%; }
 .overview-table th:nth-child(11) { width: 7%; }
-.overview-table th { color: var(--muted); font-size: 12px; font-weight: 600; text-align: center; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.overview-table th { color: var(--muted); font-size: 12px; font-weight: 400; text-align: center; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .overview-table td { padding: 7px 6px; border-bottom: 1px solid var(--border); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .overview-table tbody tr:last-child td { border-bottom: 0; }
 .host-row-el { cursor: pointer; }
 .host-row-el:hover td { background: var(--sub-bg); }
 .host-row-el.offline td { color: var(--muted); }
-.td-name { font-weight: 600; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.td-name { font-weight: 400; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .td-net { font-size: 12px; }
-.pill { display: inline-block; min-width: 44px; padding: 2px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; border: 1px solid; }
+.pill { display: inline-block; min-width: 44px; padding: 2px 10px; border-radius: 6px; font-size: 12px; font-weight: 400; border: 1px solid; }
 .pill-on { color: #fff; background: var(--bar-ok); border-color: #449d44; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
 .pill-off { color: #fff; background: var(--bar-crit); border-color: #c9302c; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
 .pctbar { position: relative; height: 18px; background: var(--border); border-radius: 4px; overflow: hidden; font-variant-numeric: tabular-nums; }
@@ -356,7 +356,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .pctbar.warn > i { background: var(--bar-warn); }
 .pctbar.crit > i { background: var(--bar-crit); }
 .pctbar.off > i { background: var(--bar-crit); transition: none; }
-.pctbar > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: var(--text); }
+.pctbar > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 400; color: var(--text); }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }
   .overview-table { font-size: 12px; }
