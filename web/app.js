@@ -99,6 +99,7 @@
   // placeholder 0s from index.html, which read as "all hosts gone"
   // during the 23 s cold load on 2026-12-24.
   var overviewRenderedKey = "";
+  var overviewNeedsPaint = false; // grid just rebuilt: paint once after syncPlayback
   var playback = {}; // agent_id -> {batchId, points, idx, step, sampleSec, host}
   var detailSig = ""; // agent_id + status + batch_id + tab + range; rebuild detail only when it changes
   var currentDetailId = null;
@@ -335,18 +336,30 @@
     if (v >= 60) return "warn";
     return "";
   }
-  // Card color is the worst of its three metrics (red outranks
-  // yellow outranks green); Offline stays grey whatever the values.
-  function metricLevel(v) {
-    if (v == null) return 0;
-    if (v >= 90) return 2;
-    if (v >= 60) return 1;
-    return 0;
-  }
+  // Classification looks at CPU ONLY (Tristan 2026-12-25): the
+  // mobile table shows CPU alone, so the stat counts must match
+  // what is visible there -- memory/disk yellows do not count.
+  // Same口径 desktop and mobile: CPU >=90 Abnormal, >=60 Warning,
+  // else Normal, Offline separate.
   function liveStatus(vals, hostStatus) {
     if (hostStatus === "Offline") return "Offline";
-    var worst = Math.max(metricLevel(vals.cpu_pct), metricLevel(vals.mem_pct), metricLevel(vals.disk_pct));
-    return worst === 2 ? "Critical" : worst === 1 ? "Warning" : "Normal";
+    var v = vals.cpu_pct;
+    if (v != null && v >= 90) return "Critical";
+    if (v != null && v >= 60) return "Warning";
+    return "Normal";
+  }
+  // Sole writer of the four category counts. Called from the 1 s
+  // tick with the SAME interpolated values that paint the bars in
+  // that tick, so counts and bar colors can never disagree (the
+  // old code counted raw latest values in renderOverview while
+  // bars showed interpolated ones -- 4 yellow bars, Warning=3).
+  function paintStatCounts(counts) {
+    var m = { Normal: "#stat-normal", Warning: "#stat-warning",
+      Critical: "#stat-abnormal", Offline: "#stat-offline" };
+    Object.keys(m).forEach(function (k) {
+      var e = $(m[k]);
+      if (e && e.textContent !== String(counts[k])) e.textContent = counts[k];
+    });
   }
 
   /* ---------- auth ---------- */
@@ -632,21 +645,18 @@
     return items.join("") + acts;
   }
   function renderOverview(hosts, deletedView) {
-    var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
-    // Classify by worst metric (Tristan 2026-12-25): any red (>=90)
-    // = Abnormal, else any yellow (>=60) = Warning, all green =
-    // Normal, Offline separate. Same liveStatus as the card colors,
-    // not the server status field.
-    hosts.forEach(function (h) { counts[liveStatus(h, h.status)] += 1; });
     $("#stat-total").textContent = hosts.length;
-    $("#stat-normal").textContent = counts.Normal;
-    $("#stat-warning").textContent = counts.Warning;
-    // Four status categories (Tristan 2026-12-25): Normal / Warning /
-    // Abnormal (Critical only) / Offline counted separately, so the
-    // four add up to the total. The label row carries only the icon +
-    // text (no count — the big number below is the count).
-    $("#stat-abnormal").textContent = counts.Critical;
-    $("#stat-offline").textContent = counts.Offline;
+    // Category counts are NOT written here for the live view: the
+    // 1 s tick owns them, classifying the same interpolated CPU
+    // values it paints (see paintStatCounts). Writing raw-value
+    // counts on the 2 s poll disagreed with the bars between
+    // ticks. Deleted view is static (no tick), so count it here
+    // from the same raw values its cards show; empty likewise.
+    if (deletedView || !hosts.length) {
+      var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
+      hosts.forEach(function (h) { counts[liveStatus(h, h.status)] += 1; });
+      paintStatCounts(counts);
+    }
     var oh = $("#overview-hint"), dh = $("#deleted-hint");
     if (oh) oh.style.display = deletedView ? "none" : "";
     if (dh) dh.style.display = deletedView ? "" : "none";
@@ -688,6 +698,7 @@
     }
     overviewSig = sig;
     if (!deletedView) {
+      overviewNeedsPaint = true;
       grid.innerHTML = overviewTableHTML(hosts);
       $all(".host-row-el", grid).forEach(function (el) {
         el.addEventListener("click", function () {
@@ -1004,10 +1015,14 @@
   function overviewTick() {
     if (showDeleted) return;
     var nowMs = Date.now();
+    var counts = { Normal: 0, Warning: 0, Critical: 0, Offline: 0 };
     lastHosts.forEach(function (h) {
+      var vals = interpValues(h, nowMs);
+      counts[liveStatus(vals, h.status)] += 1;
       var card = gridCard(h.agent_id);
-      if (card) paintValues(card, interpValues(h, nowMs), h);
+      if (card) paintValues(card, vals, h);
     });
+    if (lastHosts.length) paintStatCounts(counts);
   }
   // Interpolated display values between two REAL points (Tristan,
   // 2026-12-24): ss-like effect -- integer labels that change
@@ -1086,6 +1101,11 @@
       if (p && p._ou) { h._ou = p._ou; h._ouT = p._ouT; }
     });
     lastHosts = hosts;
+    // First paint after a grid rebuild: paint bars + counts from
+    // one interpolated snapshot at once, instead of leaving raw
+    // table values beside last tick's counts until the next
+    // aligned tick. Polls without a rebuild never paint here.
+    if (overviewNeedsPaint) { overviewNeedsPaint = false; overviewTick(); }
   }
 
   /* ---------- detail: history charts (static) ----------
@@ -1687,9 +1707,8 @@
     setMetric(card, "cpu", vals.cpu_pct, h.status);
     setMetric(card, "mem", vals.mem_pct, h.status);
     setMetric(card, "disk", vals.disk_pct, h.status);
-    // Card color follows the worst of the three live values on every
-    // 1 s tick (not just on the next batch): crossing 50% / 80%
-    // recolors the top strip, header tint and badge at once.
+    // Card color follows live CPU only (same口径 as stat counts)
+    // on every 1 s tick: crossing 60% / 90% recolors at once.
     var ls = liveStatus(vals, h.status);
     if (card._liveStatus !== ls) {
       card._liveStatus = ls;

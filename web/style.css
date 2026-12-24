@@ -164,7 +164,7 @@ a { color: var(--primary-text); }
 .page.overview-page { max-width: 1320px; }
 /* 统计卡片：总数 + 正常 / 警告 / 异常 / 离线四类，五张一行。等宽
  * 等高（网格拉伸），内容垂直与水平都居中；标签行只留图标 + 文字，大数字在下。 */
-.stat-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat-cards { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
 .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; }
 .sc-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .sc-ico { font-style: normal; font-weight: 700; }
@@ -310,11 +310,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .topbar { padding: 8px 12px; }
   .user-chip { display: none; }
   .auth-wrap { margin-top: 24px; }
-  /* 统计卡片四张一行：收紧内边距、间距与字号，360px 屏也放得下。 */
+  /* 统计卡片五张一行（手机不撑破）：minmax(0,1fr) 强制等宽收缩，
+   * 收紧内边距/间距/字号，360px 屏每卡约 64px 也放得下。 */
   .stat-cards { gap: 6px; }
-  .stat-card { padding: 8px 6px; }
-  .sc-label { font-size: 10px; gap: 3px; }
-  .sc-num { font-size: 24px; }
+  .stat-card { padding: 8px 2px; }
+  .sc-label { font-size: 10px; gap: 2px; max-width: 100%; }
+  .sc-num { font-size: 22px; }
   /* 卡片底部：运行时间另起一行，Agent 跟在它后面。 */
   .hf-break { display: block; flex-basis: 100%; height: 0; }
 }
