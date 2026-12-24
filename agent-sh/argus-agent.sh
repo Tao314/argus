@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.6"
+ARGUS_AGENT_SH_VERSION="0.2.7"
 
 VERBOSE=0
 case "${1:-}" in
@@ -798,6 +798,14 @@ if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
                         fi
                     fi
                 fi
+            fi
+            if [ -r "$cg_dir/cpuset.cpus.effective" ]; then
+                q=$(awk -F, '{ n=0; for (i=1;i<=NF;i++) { if ($i ~ /-/) { split($i,a,"-"); n+=a[2]-a[1]+1 } else if ($i != "") n++ } print n }' "$cg_dir/cpuset.cpus.effective" 2>/dev/null)
+                case "$q" in ''|*[!0-9]*) ;; *)
+                    if [ "$q" -gt 0 ] && { [ -z "$CG_CPU_CORES" ] || awk -v a="$q" -v b="$CG_CPU_CORES" 'BEGIN { exit !(a < b) }'; }; then
+                        CG_CPU_CORES="$q"
+                    fi ;;
+                esac
             fi
             [ "$cg_dir" = "/sys/fs/cgroup" ] && break
             cg_parent=$(dirname "$cg_dir")
