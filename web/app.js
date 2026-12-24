@@ -90,6 +90,13 @@
   var displayTimer = null;
   var currentView = "login";
   var overviewSig = ""; // host set + statuses; rebuild cards only when it changes
+  // Key ("hosts" / "deleted" / "public") whose data is currently
+  // rendered in the overview DOM; "" = nothing real rendered yet
+  // (first load, loading, or error). Until it matches the current
+  // view's key, the overview shows a loading state — never the
+  // placeholder 0s from index.html, which read as "all hosts gone"
+  // during the 23 s cold load on 2026-12-24.
+  var overviewRenderedKey = "";
   var playback = {}; // agent_id -> {batchId, points, idx, step, sampleSec, host}
   var detailSig = ""; // agent_id + status + batch_id + tab + range; rebuild detail only when it changes
   var currentDetailId = null;
@@ -139,13 +146,29 @@
 
   /* ---------- API ---------- */
   function token() { return localStorage.getItem(TOKEN_KEY) || ""; }
+  // In-flight GET /api/hosts list requests, by path. The overview
+  // poll, a manual refresh (visibility return, nav, retry) and the
+  // detail/settings pages all read the same list; while one request
+  // is in flight they share it instead of stacking duplicates on a
+  // cold backend (2026-12-24: three concurrent /api/hosts during a
+  // 23 s cold load). The entry is dropped as soon as the request
+  // settles, so the next poll always fetches fresh data. Normal and
+  // deleted lists are different paths and never share.
+  var hostsInflight = {};
+  function isHostsListPath(path) {
+    return path === "/api/hosts" || path === "/api/hosts?deleted=1" ||
+      /^\/api\/public\/[A-Za-z0-9_-]+\/hosts$/.test(path);
+  }
   function api(path, opts) {
     opts = opts || {};
+    var method = opts.method || "GET";
+    var dedupeKey = (method === "GET" && isHostsListPath(path)) ? path : null;
+    if (dedupeKey && hostsInflight[dedupeKey]) return hostsInflight[dedupeKey];
     var headers = { "Content-Type": "application/json" };
     var tk = token();
     if (tk) headers["Authorization"] = "Bearer " + tk;
-    return fetch(path, {
-      method: opts.method || "GET",
+    var p = fetch(path, {
+      method: method,
       headers: headers,
       body: opts.body ? JSON.stringify(opts.body) : undefined
     }).then(function (res) {
@@ -160,6 +183,16 @@
       if (e instanceof TypeError) throw new Error(t("network_error"));
       throw e;
     });
+    if (dedupeKey) {
+      hostsInflight[dedupeKey] = p;
+      // Registered before any caller handler, so a load triggered
+      // from a caller's .then starts a fresh request, not this one.
+      var clearInflight = function () {
+        if (hostsInflight[dedupeKey] === p) delete hostsInflight[dedupeKey];
+      };
+      p.then(clearInflight, clearInflight);
+    }
+    return p;
   }
 
   /* ---------- views / routing ---------- */
@@ -299,6 +332,9 @@
   function setToken(tk) { if (tk) localStorage.setItem(TOKEN_KEY, tk); }
   function logout() {
     localStorage.removeItem(TOKEN_KEY);
+    // The next login must not inherit this user's rendered overview:
+    // force the loading state until its own first load returns.
+    overviewRenderedKey = ""; overviewSig = "";
     currentDetailId = null; go("#/login"); show("login");
   }
   function showAuthError(msg) {
@@ -362,15 +398,56 @@
   }
 
   /* ---------- overview ---------- */
+  function overviewKey() {
+    return publicMode ? "public" : (showDeleted ? "deleted" : "hosts");
+  }
+  // Stat cards + server count show "–" until real data is rendered:
+  // a 0 here would claim "no hosts" while the first load is still
+  // in flight (or failed), which is exactly the 2026-12-24 report.
+  function setStatsPlaceholder() {
+    ["#stat-total", "#stat-normal", "#stat-warning", "#stat-abnormal", "#hosts-count"]
+      .forEach(function (s) { var e = $(s); if (e) e.textContent = "–"; });
+  }
+  function renderOverviewLoading() {
+    setStatsPlaceholder();
+    overviewSig = "";
+    var grid = $("#hosts-grid");
+    if (grid) {
+      grid.innerHTML = '<div class="card empty" role="status" aria-busy="true">' +
+        esc(t("loading")) + "</div>";
+    }
+  }
+  function renderOverviewError(msg, retryFn) {
+    setStatsPlaceholder();
+    overviewSig = "";
+    var grid = $("#hosts-grid");
+    if (!grid) return;
+    grid.innerHTML = '<div class="card empty" role="alert">' + esc(msg) +
+      '<div style="margin-top:12px"><button class="btn btn-secondary btn-sm" id="overview-retry">' +
+      esc(t("retry")) + "</button></div></div>";
+    var btn = $("#overview-retry", grid);
+    if (btn) btn.addEventListener("click", retryFn);
+  }
   function loadOverview() {
+    var key = overviewKey();
+    // First load for this view (or a switch to the deleted view):
+    // show loading instead of stale/placeholder numbers. When this
+    // view's data is already on screen, a poll/manual refresh keeps
+    // it visible and only swaps in the new data when it arrives.
+    if (overviewRenderedKey !== key) renderOverviewLoading();
     api("/api/hosts" + (showDeleted ? "?deleted=1" : "")).then(function (data) {
+      if (key !== overviewKey()) return; // view switched mid-flight; stale
+      overviewRenderedKey = key;
       applyPollInterval(data.sample_interval_sec, loadOverview);
       renderOverview(data.hosts || [], showDeleted);
       syncPlayback(data.hosts || []);
     }).catch(function (e) {
       if (e.status === 401) { logout(); return; }
-      var c = $("#hosts-grid");
-      if (c) c.innerHTML = '<div class="card empty">' + esc(e.message) + "</div>";
+      if (key !== overviewKey()) return;
+      // Nothing real on screen yet: error + retry. With data on
+      // screen, keep it (the poll retries on its own) and just toast.
+      if (overviewRenderedKey !== key) renderOverviewError(e.message, loadOverview);
+      else toast(e.message);
     });
   }
   // Public overview: same cards, read-only, no login. Rows carry the
@@ -379,14 +456,23 @@
   // overview; offline cards keep last-known values and never play.
   // A dead link shows one plain error, never a login form.
   function loadPublic() {
+    var key = overviewKey();
+    if (overviewRenderedKey !== key) renderOverviewLoading();
     api("/api/public/" + encodeURIComponent(publicToken) + "/hosts").then(function (data) {
+      if (key !== overviewKey()) return;
+      overviewRenderedKey = key;
       applyPollInterval(data.sample_interval_sec, loadPublic);
       renderOverview(data.hosts || [], false);
       syncPlayback(data.hosts || []);
     }).catch(function () {
+      if (key !== overviewKey()) return;
+      // A dead link is terminal, not transient: stop polling and
+      // offer a manual retry (which restarts the poll on success).
       stopPoll();
-      var c = $("#hosts-grid");
-      if (c) c.innerHTML = '<div class="card empty">' + esc(t("public_invalid")) + "</div>";
+      overviewRenderedKey = "";
+      renderOverviewError(t("public_invalid"), function () {
+        loadPublic(); restartPoll(loadPublic);
+      });
     });
   }
   // Network rate text for the card footer: "↓ 12.4 ↑ 2.1 Mbps", or
