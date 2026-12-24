@@ -1034,7 +1034,7 @@
       var sigma = (sig[k] || 0) * scale;
       if (sigma > 0 && fade > 0) {
         var ou = h._ou[k] || 0;
-        ou += -OU_THETA * ou * dt + sigma * Math.sqrt(2 * OU_THETA * dt) * gauss();
+        ou += -OU_THETA * ou * dt + sigma * Math.sqrt(2 * OU_THETA * dt) * randn();
         var cap = 0.15 * Math.max(Math.abs(b - a), sig[k] || 0);
         ou = Math.max(-cap, Math.min(cap, ou));
         h._ou[k] = ou;
