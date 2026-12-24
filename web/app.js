@@ -314,22 +314,22 @@
     return '<span class="badge badge-' + cls + '"><i class="bi">' +
       (STATUS_ICON[status] || "⊘") + "</i>" + esc(label) + "</span>";
   }
-  // Per-bar color follows its own value against the unified display
-  // thresholds (Tristan 2026-11-30): <50% green, 50-80% yellow,
-  // >=80% red. These are display colors, NOT alert rules.
+  // Per-bar color follows its own value against the ss.tao314.top
+  // thresholds (Tristan 2026-12-24): <80% green, 80-90% yellow,
+  // >=90% red. These are display colors, NOT alert rules.
   function barClass(v, status) {
     if (status === "Offline") return "off";
     if (v == null) return "";
-    if (v >= 80) return "crit";
-    if (v >= 50) return "warn";
+    if (v >= 90) return "crit";
+    if (v >= 80) return "warn";
     return "";
   }
   // Card color is the worst of its three metrics (red outranks
   // yellow outranks green); Offline stays grey whatever the values.
   function metricLevel(v) {
     if (v == null) return 0;
-    if (v >= 80) return 2;
-    if (v >= 50) return 1;
+    if (v >= 90) return 2;
+    if (v >= 80) return 1;
     return 0;
   }
   function liveStatus(vals, hostStatus) {
