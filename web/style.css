@@ -219,7 +219,7 @@ a { color: var(--primary-text); }
 .host-card.offline { background: var(--sub-bg); }
 .host-card.offline .hc-name, .host-card.offline .hm-value { color: var(--muted); }
 .bar { height: 8px; background: var(--border); border-radius: 8px; overflow: hidden; margin-top: 4px; }
-.bar > i { display: block; height: 100%; border-radius: 8px; background: var(--ok-bar); transition: none; }
+.bar > i { display: block; height: 100%; border-radius: 8px; background: var(--ok-bar); transition: width 1000ms linear; }
 .bar.warn > i { background: var(--warn-bar); }
 .bar.crit > i { background: var(--crit-bar); }
 .bar.off > i { background: var(--off-bar); transition: none; }
@@ -327,10 +327,13 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .pill-on { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
 .pill-off { color: var(--crit); background: var(--crit-bg); border-color: var(--crit-border); }
 .pctbar { position: relative; height: 18px; min-width: 76px; background: var(--border); border-radius: 4px; overflow: hidden; }
-.pctbar > i { display: block; height: 100%; background: var(--ok-bar); }
+/* 1 s linear width glide between display ticks: the tick sets a new
+   interpolated width every second and the transition carries the bar
+   there smoothly instead of jumping a whole step at once. */
+.pctbar > i { display: block; height: 100%; background: var(--ok-bar); transition: width 1000ms linear; }
 .pctbar.warn > i { background: var(--warn-bar); }
 .pctbar.crit > i { background: var(--crit-bar); }
-.pctbar.off > i { background: var(--off-bar); }
+.pctbar.off > i { background: var(--off-bar); transition: none; }
 .pctbar > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: var(--text); }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }

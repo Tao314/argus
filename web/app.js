@@ -530,7 +530,7 @@
   }
   function pctCell(field, value, status) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : Math.round(value) + "%";
+    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value);
     return '<div class="pctbar ' + barClass(value, status) + '">' +
       '<i data-bar="' + field + '" style="width:' + pct + '%"></i>' +
       '<span data-field="' + field + '">' + label + "</span></div>";
@@ -1574,7 +1574,7 @@
     if (v) {
       var inTable = v.closest && v.closest(".pctbar");
       v.textContent = inTable
-        ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : Math.round(value) + "%")
+        ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value))
         : fmtPct(value);
     }
     var bar = card.querySelector('[data-bar="' + field + '"]');
