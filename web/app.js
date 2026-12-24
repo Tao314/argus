@@ -77,7 +77,7 @@
   var publicToken = "";
   // Fetch interval, in ms. Follows the centre's sample interval
   // (GET /api/hosts returns it); defaults to the 10 s sample interval.
-  var pollMs = 10000;
+  var pollMs = 2000; // ss mechanism: poll every 2 s
   // Display frame, in ms (10 fps). Decoupled from the sample
   // interval: interpolation is evaluated continuously at this rate
   // so bars glide instead of stepping once a second (the reference
@@ -229,12 +229,11 @@
     if (page) page.classList.toggle("overview-page", view === "overview");
     currentView = view;
     stopPoll(); stopDisplay();
-    if (view === "overview") {
+    if (view === "overview") { pollMs = 2000;
       if (publicMode) { loadPublic(); restartPoll(loadPublic); }
       else { loadOverview(); restartPoll(loadOverview); }
-      startDisplay();
     }
-    if (view === "detail" && currentDetailId) { loadDetail(); restartPoll(loadDetail); }
+    if (view === "detail" && currentDetailId) { pollMs = 10000; loadDetail(); restartPoll(loadDetail); }
     // Detail never starts the 1 s display timer: its history curves
     // are static and only change when a new report batch arrives.
     if (view === "settings") renderSettings();
@@ -248,8 +247,7 @@
   // the 10 s default.
   function applyPollInterval(sample, fn) {
     sampleSec = (sample >= 2 && sample <= 60) ? sample : 10;
-    var ms = sampleSec * 1000;
-    if (ms !== pollMs) { pollMs = ms; if (fn) restartPoll(fn); }
+    // Poll rate is fixed at 2 s (ss mechanism), not sample-driven.
   }
   function go(hash) { location.hash = hash; }
   function route() {
@@ -274,6 +272,7 @@
 
   /* ---------- formatting ---------- */
   function fmtPct(v) { return v == null ? "N/A" : (Math.round(v * 10) / 10) + "%"; }
+  function fmtPctInt(v) { return v == null ? "N/A" : Math.round(v) + "%"; }
   function fmtNum(v, unit) {
     if (v == null) return "N/A";
     // Axis labels must stay short: 400000000 -> "400M", never a
@@ -535,7 +534,7 @@
   }
   function pctCell(field, value, status) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value);
+    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPctInt(value);
     return '<div class="pctbar ' + barClass(value, status) + '">' +
       '<i data-bar="' + field + '" style="width:' + pct + '%"></i>' +
       '<span data-field="' + field + '">' + label + "</span></div>";
@@ -554,17 +553,17 @@
     var rows = hosts.map(function (h) {
       var off = h.status === "Offline";
       var pill = off
-        ? '<span class="pill pill-off">' + esc(t("pill_offline")) + "</span>"
-        : '<span class="pill pill-on">' + esc(t("pill_online")) + "</span>";
+        ? '<span class="pill pill-off" data-field="pill">' + esc(t("pill_offline")) + "</span>"
+        : '<span class="pill pill-on" data-field="pill">' + esc(t("pill_online")) + "</span>";
       return '<tr class="host-row-el' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
         "<td>" + pill + "</td>" +
         '<td class="td-name" title="' + esc(h.name) + '">' + esc(h.name) + "</td>" +
-        '<td class="col-desk">' + esc(systemText(h)) + "</td>" +
-        "<td>" + esc(h.location || "—") + "</td>" +
+        '<td class="col-desk" data-field="tsys">' + esc(systemText(h)) + "</td>" +
+        "<td data-field=\"tloc\">" + esc(h.location || "—") + "</td>" +
         '<td class="col-desk"><span data-field="tuptime">' + esc(off ? "—" : fmtUptimeTable(h.uptime_sec)) + "</span></td>" +
         '<td class="col-desk"><span data-field="tload">' + (off || h.load1 == null ? "—" : fmtNum(h.load1)) + "</span></td>" +
         '<td class="td-net"><span data-field="tnet">' + esc(off ? "—" : netRateText(h.net_rx_mbps, h.net_tx_mbps)) + "</span></td>" +
-        '<td class="col-desk td-net">' + esc(trafficText(h)) + "</td>" +
+        '<td class="col-desk td-net" data-field="ttraffic">' + esc(trafficText(h)) + "</td>" +
         "<td>" + pctCell("cpu", off ? null : h.cpu_pct, h.status) + "</td>" +
         '<td class="col-desk">' + pctCell("mem", off ? null : h.mem_pct, h.status) + "</td>" +
         '<td class="col-desk">' + pctCell("disk", off ? null : h.disk_pct, h.status) + "</td></tr>";
@@ -647,9 +646,29 @@
     // with last_report_at, and that must not reshuffle the cards.)
     // Otherwise the 1 s display tick only updates numbers in place, so
     // the cards never flicker or jump while the values move.
-    var sig = hosts.map(function (h) { return h.agent_id + ":" + h.status; }).sort().join("|") +
+    // Row order is FIXED once rendered (backend abnormal-first at
+    // first paint): status flips must not reshuffle rows live.
+    var sig = hosts.map(function (h) { return h.agent_id; }).sort().join("|") +
       (deletedView ? "|del" : "");
-    if (sig === overviewSig && grid.children.length) return;
+    if (sig === overviewSig && grid.children.length) {
+      if (!deletedView) hosts.forEach(function (h) {
+        var row = gridCard(h.agent_id); if (!row) return;
+        var off = h.status === "Offline";
+        row.classList.toggle("offline", off);
+        var pill = row.querySelector('[data-field="pill"]');
+        if (pill) {
+          var pc = "pill " + (off ? "pill-off" : "pill-on");
+          if (pill.className !== pc) pill.className = pc;
+          var pt = off ? t("pill_offline") : t("pill_online");
+          if (pill.textContent !== pt) pill.textContent = pt;
+        }
+        [["tsys", systemText(h)], ["tloc", h.location || "—"], ["ttraffic", trafficText(h)]].forEach(function (kv) {
+          var el = row.querySelector('[data-field="' + kv[0] + '"]');
+          if (el && el.textContent !== kv[1]) el.textContent = kv[1];
+        });
+      });
+      return;
+    }
     overviewSig = sig;
     if (!deletedView) {
       grid.innerHTML = overviewTableHTML(hosts);
@@ -851,11 +870,14 @@
     return sig;
   }
   function interpPoint(pm1, p0, p1, p2, frac) {
+    // Smoothstep easing between the two real points only: no spline
+    // overshoot, no direction reversals (ss-style ease glide).
+    var e = frac * frac * (3 - 2 * frac);
     var pt = { disk_mount: p0.disk_mount };
     PLAY_METRICS.forEach(function (m) {
-      pt[m.k] = catmullRom(pm1[m.k], p0[m.k], p1[m.k], p2[m.k], frac);
+      pt[m.k] = lerpNum(p0[m.k], p1[m.k], e);
     });
-    pt.uptime_sec = catmullRom(pm1.uptime_sec, p0.uptime_sec, p1.uptime_sec, p2.uptime_sec, frac);
+    pt.uptime_sec = lerpNum(p0.uptime_sec, p1.uptime_sec, e);
     return pt;
   }
   // OU wobble, stepped by dt seconds per call (one display frame).
@@ -873,22 +895,8 @@
     load1: 0.35, load5: 0.25, load15: 0.2
   };
   function applyNoise(st, pt, p0, p1) {
-    PLAY_METRICS.forEach(function (m) {
-      var sig = (st.sigma[m.k] || 0) *
-        (st.sparse ? (SPARSE_NOISE_SCALE[m.k] != null ? SPARSE_NOISE_SCALE[m.k] : 0.5) : 1);
-      if (!sig) return;
-      var dt = DISPLAY_MS / 1000;
-      var ou = st.ou[m.k] || 0;
-      ou += -OU_THETA * dt * ou + sig * Math.sqrt(2 * OU_THETA * dt) * randn();
-      var diff = (p1[m.k] == null || p0[m.k] == null) ? 0 : Math.abs(p1[m.k] - p0[m.k]);
-      var cap = 0.2 * Math.max(diff, sig);
-      if (ou > cap) ou = cap;
-      if (ou < -cap) ou = -cap;
-      st.ou[m.k] = ou;
-      if (pt[m.k] == null) return;
-      var v = pt[m.k] + ou;
-      pt[m.k] = m.clamp === "pct" ? Math.min(100, Math.max(0, v)) : Math.max(0, v);
-    });
+    // No synthetic wobble: ss-style calm. Values move only between
+    // real points; fake jitter made digits dance (Tristan, 12-24).
     return pt;
   }
   // The point to display right now, without stepping: the next real
@@ -975,52 +983,17 @@
     // Overview only: the detail page is static history and never ticks.
     if (currentView === "overview") overviewTick();
   }
-  function overviewTick() {
-    if (showDeleted) return;
-    Object.keys(playback).forEach(function (id) {
-      var st = playback[id];
-      var card = gridCard(id);
-      if (!card || !st.points.length) return;
-      paintValues(card, advanceState(st), st.host);
-    });
-  }
+  function overviewTick() { /* ss mechanism: no display tick */ }
   function syncPlayback(hosts) {
+    // ss mechanism, replicated exactly: every 2 s poll paints the
+    // latest REAL values; the bar's CSS transition (width .6s ease)
+    // plus animated stripes are the whole animation. No frontend
+    // interpolation, no synthetic wobble, digits are integers and
+    // change only when new data arrives.
     if (showDeleted) return;
     hosts.forEach(function (h) {
       var card = gridCard(h.agent_id);
-      if (!card) return;
-      if (h.status === "Offline") {
-        if (playback[h.agent_id]) { delete playback[h.agent_id]; paintValues(card, h, h); }
-        return;
-      }
-      var pts = h.points || [];
-      var st = playback[h.agent_id];
-      if (pts.length && isSparse(pts)) {
-        // Sparse single-point reports: delayed interpolation over the
-        // recent real points; refresh points/offset each poll without
-        // resetting the wobble, the display clock does the moving.
-        var tLast = pointMs(pts[pts.length - 1]);
-        var tRecv = Date.parse(h.last_report_at || "");
-        var offset = (tLast != null && !isNaN(tRecv))
-          ? Math.max(-120000, Math.min(120000, tLast - tRecv)) : 0;
-        if (!st || !st.sparse) {
-          st = playback[h.agent_id] = { sparse: true, points: pts, host: h, sigma: batchSigma(pts), ou: {}, clockOffsetMs: offset };
-        } else {
-          st.points = pts; st.host = h; st.sigma = batchSigma(pts); st.clockOffsetMs = offset;
-        }
-        paintValues(card, sparsePoint(st), h);
-      } else if (pts.length) {
-        if (!st || st.sparse || st.batchId !== h.batch_id) {
-          st = playback[h.agent_id] = { batchId: h.batch_id, points: pts, idx: 0, step: 0, sampleSec: sampleSec, host: h, sigma: batchSigma(pts), ou: {} };
-          paintValues(card, pts[0], h); // snap to the first real point
-        } else {
-          st.host = h; // keep status/lastseen fresh; idx/step keep running
-        }
-      } else {
-        // No batch history (host reported before this build): hold latest scalars.
-        if (st) delete playback[h.agent_id];
-        paintValues(card, h, h);
-      }
+      if (card) paintValues(card, h, h);
     });
   }
 
@@ -1584,14 +1557,18 @@
     var v = card.querySelector('[data-field="' + field + '"]');
     if (v) {
       var inTable = v.closest && v.closest(".pctbar");
-      var txt = inTable
-        ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value))
-        : fmtPct(value);
-      if (v.textContent !== txt) v.textContent = txt;
+      // Table labels: integer %, updated at most once a second
+      // (ss-style: digits change on refresh, never per frame).
+      {
+        var txt = inTable
+          ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPctInt(value))
+          : fmtPct(value);
+        if (v.textContent !== txt) v.textContent = txt;
+      }
     }
     var bar = card.querySelector('[data-bar="' + field + '"]');
     if (bar) {
-      var w = (value == null ? 0 : Math.max(0, Math.min(100, value))).toFixed(2) + "%";
+      var w = Math.round(value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
       if (bar.style.width !== w) bar.style.width = w;
       var bc = barClass(value, status);
       if (bar._bc !== bc) {
@@ -1633,9 +1610,6 @@
     // Bars + pct labels paint every display frame (10 fps); the
     // text fields below only change once a second -- at frame rate
     // the digits would flicker unreadably.
-    var nowSec = Math.floor(Date.now() / 1000);
-    if (card._textSec === nowSec) return;
-    card._textSec = nowSec;
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tnet", h.status === "Offline" ? "—" : netRateText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tload", h.status === "Offline" || vals.load1 == null ? "—" : fmtNum(vals.load1));
