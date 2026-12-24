@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     bootstrap_used BOOLEAN NOT NULL,
     agent_token_hash VARCHAR(64) NOT NULL,
     agent_version VARCHAR(32) NOT NULL,
-    upgrade_status VARCHAR(64) NOT NULL,
+    upgrade_status VARCHAR(64) NOT NULL DEFAULT '',
     restart_count INTEGER NOT NULL,
     spool_backlog INTEGER NOT NULL,
     report_interval_sec INTEGER NOT NULL,
@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS hosts (
     deleted_at DATETIME,
     cleanup_confirmed BOOLEAN NOT NULL,
     created_at DATETIME NOT NULL,
+    location VARCHAR(64) NOT NULL DEFAULT '',
+    location_ip VARCHAR(64) NOT NULL DEFAULT '',
+    location_manual BOOLEAN NOT NULL DEFAULT 0,
+    net_rx_bytes INTEGER,
+    net_tx_bytes INTEGER,
     PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_hosts_agent_id ON hosts (agent_id);
@@ -248,6 +253,11 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("cpu_mhz", "ALTER TABLE hosts ADD COLUMN cpu_mhz FLOAT NOT NULL DEFAULT 0"),
         ("swap_total_gb", "ALTER TABLE hosts ADD COLUMN swap_total_gb FLOAT NOT NULL DEFAULT 0"),
         ("last_report_ip", "ALTER TABLE hosts ADD COLUMN last_report_ip VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("location", "ALTER TABLE hosts ADD COLUMN location VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("location_ip", "ALTER TABLE hosts ADD COLUMN location_ip VARCHAR(64) NOT NULL DEFAULT ''"),
+        ("location_manual", "ALTER TABLE hosts ADD COLUMN location_manual BOOLEAN NOT NULL DEFAULT 0"),
+        ("net_rx_bytes", "ALTER TABLE hosts ADD COLUMN net_rx_bytes INTEGER"),
+        ("net_tx_bytes", "ALTER TABLE hosts ADD COLUMN net_tx_bytes INTEGER"),
     ])?;
     ensure_columns(conn, "metric_points", &[
         ("cpu_user_pct", "ALTER TABLE metric_points ADD COLUMN cpu_user_pct FLOAT"),

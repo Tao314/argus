@@ -352,13 +352,19 @@ pub struct Host {
     pub deleted_at: Option<String>,
     pub cleanup_confirmed: bool,
     pub created_at: String,
+    pub location: String,
+    pub location_ip: String,
+    pub location_manual: bool,
+    pub net_rx_bytes: Option<i64>,
+    pub net_tx_bytes: Option<i64>,
 }
 
 const HOST_COLS: &str = "id, tenant_id, agent_id, name, os, arch, cpu_cores, mem_total_gb, \
     metric_scope, hostname, cpu_model, cpu_threads, cpu_mhz, swap_total_gb, last_report_ip, \
     bootstrap_token_hash, bootstrap_used, agent_token_hash, agent_version, \
     restart_count, spool_backlog, report_interval_sec, sample_interval_sec, last_report_at, \
-    deleted, deleted_at, cleanup_confirmed, created_at";
+    deleted, deleted_at, cleanup_confirmed, created_at, location, location_ip, \
+    location_manual, net_rx_bytes, net_tx_bytes";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     Ok(Host {
@@ -390,6 +396,11 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         deleted_at: r.get(25)?,
         cleanup_confirmed: r.get::<_, i64>(26)? != 0,
         created_at: r.get(27)?,
+        location: r.get::<_, Option<String>>(28)?.unwrap_or_default(),
+        location_ip: r.get::<_, Option<String>>(29)?.unwrap_or_default(),
+        location_manual: r.get::<_, Option<i64>>(30)?.unwrap_or(0) != 0,
+        net_rx_bytes: r.get(31)?,
+        net_tx_bytes: r.get(32)?,
     })
 }
 
@@ -959,6 +970,8 @@ struct PointSample {
     ts_db: String,
     fields: HashMap<&'static str, Option<f64>>,
     uptime_sec: Option<i64>,
+    net_rx_bytes: Option<i64>,
+    net_tx_bytes: Option<i64>,
     disks: Vec<DiskSample>,
 }
 
@@ -968,6 +981,83 @@ const POINT_FLOAT_FIELDS: &[&str] = &[
     "net_rx_mbps", "net_tx_mbps", "disk_read_mbps", "disk_write_mbps",
     "ping_ms", "ping_loss_pct",
 ];
+
+
+// ---------- location by egress IP ----------
+// Cached in hosts.location + location_ip; a manual edit
+// (location_manual=1) is never overridden. Lookup is a plain HTTP
+// GET to ip-api.com (no key) on a detached thread with short
+// timeouts; any failure leaves location empty (frontend shows —)
+// and the next report retries.
+fn is_public_ip(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let o = v4.octets();
+            !v4.is_private() && !v4.is_loopback() && !v4.is_link_local()
+                && !v4.is_unspecified() && !v4.is_broadcast()
+                && !(o[0] == 100 && (64..=127).contains(&o[1])) // CGNAT
+                && !(o[0] == 198 && (o[1] == 18 || o[1] == 19)) // benchmarking/fake-ip
+        }
+        Ok(std::net::IpAddr::V6(v6)) => !v6.is_loopback() && !v6.is_unspecified(),
+        Err(_) => false,
+    }
+}
+
+fn spawn_geo_lookup(db_path: String, host_id: i64, ip: String) {
+    std::thread::spawn(move || {
+        let body = geo_fetch(&ip).unwrap_or_default();
+        let v: Value = match serde_json::from_str(body.trim()) {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        if v.get("status").and_then(|s| s.as_str()) != Some("success") { return; }
+        let city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").trim();
+        let country = v.get("country").and_then(|s| s.as_str()).unwrap_or("").trim();
+        let loc = if !city.is_empty() { city } else { country };
+        if loc.is_empty() { return; }
+        if let Ok(conn) = crate::db::open(&db_path) {
+            let _ = conn.execute(
+                "UPDATE hosts SET location=?1, location_ip=?2 WHERE id=?3 AND location_manual=0",
+                params![loc, ip, host_id],
+            );
+        }
+    });
+}
+
+fn geo_fetch(ip: &str) -> Option<String> {
+    use std::io::{Read, Write};
+    let url = format!("http://ip-api.com/json/{ip}?fields=status,city,country");
+    // Direct TCP first (no external process on a normal host).
+    if let Ok(mut it) = std::net::ToSocketAddrs::to_socket_addrs(&("ip-api.com", 80)) {
+        if let Some(addr) = it.next() {
+            if let Ok(mut stream) = std::net::TcpStream::connect_timeout(
+                &addr, std::time::Duration::from_secs(4)) {
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(4)));
+                let req = format!(
+                    "GET /json/{ip}?fields=status,city,country HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n");
+                if stream.write_all(req.as_bytes()).is_ok() {
+                    let mut resp = String::new();
+                    if stream.read_to_string(&mut resp).is_ok() {
+                        if let Some(b) = resp.split("\r\n\r\n").nth(1) {
+                            if b.contains("\"success\"") { return Some(b.to_string()); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Fallback: curl/wget where direct TCP is proxied or blocked.
+    for (prog, args) in [
+        ("curl", vec!["-s", "-m", "4", url.as_str()]),
+        ("wget", vec!["-qO-", "-T", "4", url.as_str()]),
+    ] {
+        if let Ok(out) = std::process::Command::new(prog).args(&args).output() {
+            let s = String::from_utf8_lossy(&out.stdout).to_string();
+            if s.contains("\"success\"") { return Some(s); }
+        }
+    }
+    None
+}
 
 pub async fn report(
     State(state): State<Arc<AppState>>,
@@ -1038,10 +1128,16 @@ pub async fn report(
                 return Err(ApiErr::validation("disks", "Input should be a valid list", other.clone()));
             }
         }
+        let opt_bytes = |k: &str| match pm.get(k) {
+            None | Some(Value::Null) => None,
+            Some(v) => as_int(v).filter(|n| *n >= 0),
+        };
         points.push(PointSample {
             ts_db: timeutil::fmt_db(ts_sec, ts_us),
             fields,
             uptime_sec,
+            net_rx_bytes: opt_bytes("net_rx_bytes"),
+            net_tx_bytes: opt_bytes("net_tx_bytes"),
             disks,
         });
     }
@@ -1099,6 +1195,7 @@ pub async fn report(
     }
 
     let now_db = timeutil::now_db();
+    let geo_ip = std::cell::RefCell::new(String::new());
     let tx = conn.transaction().map_err(|e| err(500, &e.to_string()))?;
     let stored = {
         tx.execute(
@@ -1170,6 +1267,7 @@ pub async fn report(
             peer.ip().to_string()
         };
         let report_ip = if report_ip.is_empty() { host.last_report_ip.clone() } else { report_ip };
+        *geo_ip.borrow_mut() = report_ip.clone();
         let (hi_os, hostname, cpu_model, hi_cores, cpu_threads, cpu_mhz, hi_mem, swap_total) =
             match &host_info {
                 Some((os, hn, cm, cc, ct, mhz, mem, swap)) => (
@@ -1198,12 +1296,16 @@ pub async fn report(
                 hostname=?4, cpu_model=?5, cpu_cores=?6, cpu_threads=?7, cpu_mhz=?8,
                 mem_total_gb=?9, swap_total_gb=?10, sample_interval_sec=?11,
                 report_interval_sec=?12, restart_count=?13,
-                spool_backlog=?14, os=?15
+                spool_backlog=?14, os=?15,
+                net_rx_bytes=COALESCE(?17, net_rx_bytes),
+                net_tx_bytes=COALESCE(?18, net_tx_bytes)
              WHERE id=?16",
             params![
                 now_db, new_agent_version, report_ip, hostname, cpu_model, hi_cores,
                 cpu_threads, cpu_mhz, hi_mem, swap_total, sample_sec, report_sec,
-                restart_count, spool_backlog, hi_os, host.id
+                restart_count, spool_backlog, hi_os, host.id,
+                points.last().and_then(|p| p.net_rx_bytes),
+                points.last().and_then(|p| p.net_tx_bytes)
             ],
         )
         .map_err(|e| err(500, &e.to_string()))?;
@@ -1218,6 +1320,14 @@ pub async fn report(
     };
     tx.commit().map_err(|e| err(500, &e.to_string()))?;
     drop(conn);
+    // Location by egress IP (cached in hosts.location/location_ip;
+    // manual edits win). Lookup runs off-thread, never blocks report.
+    let ip = geo_ip.into_inner();
+    if !host.location_manual && is_public_ip(&ip)
+        && (host.location.is_empty() || host.location_ip != ip)
+    {
+        spawn_geo_lookup(state.db_path.clone(), host.id, ip);
+    }
     invalidate_overview(&state);
     json_ok(json!({
         "accepted": true, "duplicate": false, "points_stored": stored,
@@ -1264,6 +1374,11 @@ pub async fn rename_host(
     let tenant = tenant_of(&h);
     let m = body_obj(&body)?;
     let name = req_str(&m, "name", 1, 64)?;
+    let location = match m.get("location") {
+        None => None,
+        Some(Value::Null) => Some(String::new()),
+        Some(_) => Some(opt_str(&m, "location", "")?.trim().chars().take(64).collect::<String>()),
+    };
     let conn = state.db.lock().unwrap();
     current_user(&conn, &h)?;
     let host = get_host(&conn, &tenant, &agent_id)?;
@@ -1271,10 +1386,23 @@ pub async fn rename_host(
         return Err(err(404, "host not found"));
     }
     let name = name.trim().to_string();
-    let _ = conn.execute("UPDATE hosts SET name=?1 WHERE id=?2", params![name, host.id]);
+    match &location {
+        // Non-empty = manual location (geo lookup stops overriding);
+        // empty = back to auto lookup by egress IP.
+        Some(loc) => {
+            let _ = conn.execute(
+                "UPDATE hosts SET name=?1, location=?2, location_manual=?3, location_ip='' WHERE id=?4",
+                params![name, loc, (!loc.is_empty()) as i64, host.id],
+            );
+        }
+        None => {
+            let _ = conn.execute("UPDATE hosts SET name=?1 WHERE id=?2", params![name, host.id]);
+        }
+    }
     drop(conn);
     invalidate_overview(&state);
-    json_ok(json!({"agent_id": host.agent_id, "name": name}))
+    json_ok(json!({"agent_id": host.agent_id, "name": name,
+                   "location": location.unwrap_or(host.location)}))
 }
 
 pub async fn delete_host(
@@ -1394,6 +1522,9 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
             "load15": latest.get("load15").cloned().unwrap_or(Value::Null),
             "uptime_sec": latest.get("uptime_sec").cloned().unwrap_or(Value::Null),
             "agent_version": host.agent_version,
+            "location": opt_nonempty(&host.location),
+            "net_rx_bytes": host.net_rx_bytes,
+            "net_tx_bytes": host.net_tx_bytes,
             "last_report_ip": opt_nonempty(&host.last_report_ip),
             "swap_pct": latest.get("swap_pct").cloned().unwrap_or(Value::Null),
             "disk_read_mbps": latest.get("disk_read_mbps").cloned().unwrap_or(Value::Null),
@@ -1842,6 +1973,10 @@ fn public_host_rows(conn: &Connection, tenant: &str) -> Vec<Value> {
         // Status + basic metrics only: no IP, version, processes, specs.
         rows.push(json!({
             "agent_id": host.agent_id, "name": host.name, "os": host.os,
+            "metric_scope": host.metric_scope,
+            "location": opt_nonempty(&host.location),
+            "net_rx_bytes": host.net_rx_bytes,
+            "net_tx_bytes": host.net_tx_bytes,
             "status": status,
             "cpu_pct": latest.get("cpu_pct").cloned().unwrap_or(Value::Null),
             "mem_pct": latest.get("mem_pct").cloned().unwrap_or(Value::Null),

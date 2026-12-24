@@ -490,6 +490,83 @@
       ? "N/A"
       : "↓ " + fmtNum(rx) + " ↑ " + fmtNum(tx) + " Mbps";
   }
+  // Overview table (desktop full columns, mobile slim columns):
+  // bytes like the reference layout — 59B, 7K, 19.7M, 14.97T.
+  function fmtBytes(n) {
+    if (n == null || isNaN(n)) return "—";
+    var u = ["B", "K", "M", "G", "T", "P"], i = 0, v = Math.abs(n);
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i += 1; }
+    var s = i === 0 ? String(Math.round(v))
+      : (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)).replace(/\.?0+$/, "");
+    return s + u[i];
+  }
+  function netRateText(rxMbps, txMbps) {
+    if (rxMbps == null && txMbps == null) return "—";
+    var b = function (m) { return m == null ? "—" : fmtBytes(m * 1e6 / 8); };
+    return b(rxMbps) + " | " + b(txMbps);
+  }
+  function trafficText(h) {
+    if (h.net_rx_bytes == null && h.net_tx_bytes == null) return "—";
+    return fmtBytes(h.net_rx_bytes) + " | " + fmtBytes(h.net_tx_bytes);
+  }
+  function fmtUptimeTable(sec) {
+    if (sec == null) return "—";
+    var d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600),
+        m = Math.floor(sec % 3600 / 60), s = Math.floor(sec % 60);
+    if (document.documentElement.lang === "en") {
+      if (d) return d + "d";
+      if (h) return h + "h " + m + "m";
+      return m + "m";
+    }
+    if (d) return d + " 天";
+    if (h) return h + " 小时 " + m + " 分";
+    if (m) return m + " 分";
+    return s + " 秒";
+  }
+  function systemText(h) {
+    var s = h.os || "";
+    if (h.metric_scope === "container") s += (s ? " · " : "") + t("scope_container_short");
+    return s || "—";
+  }
+  function pctCell(field, value, status) {
+    var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
+    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : Math.round(value) + "%";
+    return '<div class="pctbar ' + barClass(value, status) + '">' +
+      '<i data-bar="' + field + '" style="width:' + pct + '%"></i>' +
+      '<span data-field="' + field + '">' + label + "</span></div>";
+  }
+  function overviewTableHTML(hosts) {
+    var head = "<thead><tr>" +
+      "<th>" + esc(t("th_status")) + "</th><th>" + esc(t("th_node")) + "</th>" +
+      '<th class="col-desk">' + esc(t("th_system")) + "</th>" +
+      "<th>" + esc(t("th_location")) + "</th>" +
+      '<th class="col-desk">' + esc(t("th_uptime")) + "</th>" +
+      '<th class="col-desk">' + esc(t("th_load")) + "</th>" +
+      "<th>" + esc(t("th_net")) + "</th>" +
+      '<th class="col-desk">' + esc(t("th_traffic")) + "</th>" +
+      "<th>CPU</th><th>" + esc(t("memory")) + "</th>" +
+      '<th class="col-desk">' + esc(t("th_disk")) + "</th></tr></thead>";
+    var rows = hosts.map(function (h) {
+      var off = h.status === "Offline";
+      var pill = off
+        ? '<span class="pill pill-off">' + esc(t("pill_offline")) + "</span>"
+        : '<span class="pill pill-on">' + esc(t("pill_online")) + "</span>";
+      return '<tr class="host-row-el' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
+        "<td>" + pill + "</td>" +
+        '<td class="td-name" title="' + esc(h.name) + '">' + esc(h.name) + "</td>" +
+        '<td class="col-desk">' + esc(systemText(h)) + "</td>" +
+        "<td>" + esc(h.location || "—") + "</td>" +
+        '<td class="col-desk"><span data-field="tuptime">' + esc(off ? "—" : fmtUptimeTable(h.uptime_sec)) + "</span></td>" +
+        '<td class="col-desk"><span data-field="tload">' + (off || h.load1 == null ? "—" : fmtNum(h.load1)) + "</span></td>" +
+        '<td class="td-net"><span data-field="tnet">' + esc(off ? "—" : netRateText(h.net_rx_mbps, h.net_tx_mbps)) + "</span></td>" +
+        '<td class="col-desk td-net">' + esc(trafficText(h)) + "</td>" +
+        "<td>" + pctCell("cpu", off ? null : h.cpu_pct, h.status) + "</td>" +
+        "<td>" + pctCell("mem", off ? null : h.mem_pct, h.status) + "</td>" +
+        '<td class="col-desk">' + pctCell("disk", off ? null : h.disk_pct, h.status) + "</td></tr>";
+    }).join("");
+    return '<div class="card overview-table-wrap"><table class="overview-table">' +
+      head + "<tbody>" + rows + "</tbody></table></div>";
+  }
   // One metric column of a host card: label above, big value, 6px bar
   // below. The three columns share the row equally (flex:1, min-width:0
   // in CSS), so a label or a value can never paint over its neighbours
@@ -569,6 +646,16 @@
       (deletedView ? "|del" : "");
     if (sig === overviewSig && grid.children.length) return;
     overviewSig = sig;
+    if (!deletedView) {
+      grid.innerHTML = overviewTableHTML(hosts);
+      $all(".host-row-el", grid).forEach(function (el) {
+        el.addEventListener("click", function () {
+          if (publicMode) return;
+          go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id")));
+        });
+      });
+      return;
+    }
     // One card per host (design mockup: status strip + tinted header,
     // name + specs, status badge, CPU / memory / disk columns, footer
     // with network / Load / uptime / Agent). Colors are Argus scheme A
@@ -1484,11 +1571,19 @@
   }
   function setMetric(card, field, value, status) {
     var v = card.querySelector('[data-field="' + field + '"]');
-    if (v) v.textContent = fmtPct(value);
+    if (v) {
+      var inTable = v.closest && v.closest(".pctbar");
+      v.textContent = inTable
+        ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : Math.round(value) + "%")
+        : fmtPct(value);
+    }
     var bar = card.querySelector('[data-bar="' + field + '"]');
     if (bar) {
       bar.style.width = (value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
-      bar.parentElement.className = "bar " + barClass(value, status);
+      var pc = bar.parentElement;
+      pc.classList.remove("warn", "crit", "off");
+      var bc = barClass(value, status);
+      if (bc) pc.classList.add(bc);
     }
   }
   // A host card holds all of its fields in one <article>, so the 1 s
@@ -1518,6 +1613,10 @@
       if (b) b.outerHTML = statusBadge(ls);
     }
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
+    setFieldAll(rows, "tnet", h.status === "Offline" ? "—" : netRateText(vals.net_rx_mbps, vals.net_tx_mbps));
+    setFieldAll(rows, "tload", h.status === "Offline" || vals.load1 == null ? "—" : fmtNum(vals.load1));
+    setFieldAll(rows, "tuptime", h.status === "Offline" ? "—" :
+      fmtUptimeTable(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec));
     // Load 1 / 5 / 15 move together; a missing one shows N/A, never 0.
     ["load1", "load5", "load15"].forEach(function (k) {
       setFieldAll(rows, k, fmtNum(vals[k]));
@@ -1540,7 +1639,7 @@
   }
   function gridCard(agentId) {
     var grid = $("#hosts-grid");
-    return grid ? grid.querySelector('.host-card[data-id="' + agentId + '"]') : null;
+    return grid ? grid.querySelector('[data-id="' + agentId + '"]') : null;
   }
   /* ---------- detail ---------- */
   // Full detail load (entering the page, and the 10 s poll): detail
@@ -1920,6 +2019,7 @@
         '<span class="hr-name">' + esc(h.name) + "</span>" +
         statusBadge(h.status) +
         (spec ? '<span class="hr-meta">' + spec + "</span>" : "") +
+        (h.location ? '<span class="hr-meta">' + esc(h.location) + "</span>" : "") +
         '<span class="hr-spacer"></span>' +
         '<span class="hr-actions">' +
         '<button class="btn btn-secondary btn-xs" data-act="rename">' + esc(t("rename")) + "</button>" +
@@ -1933,7 +2033,10 @@
       $all("[data-act]", row).forEach(function (btn) {
         btn.addEventListener("click", function () {
           var act = btn.getAttribute("data-act");
-          if (act === "rename") openRenameModal(id, nameEl ? nameEl.textContent : "");
+          if (act === "rename") {
+            var hh = hosts.filter(function (x) { return x.agent_id === id; })[0];
+            openRenameModal(id, nameEl ? nameEl.textContent : "", hh ? (hh.location || "") : "");
+          }
           else if (act === "reissue") openReissueModal(id);
           else openDeleteModal(id, nameEl ? nameEl.textContent : "");
         });
@@ -1998,11 +2101,12 @@
   }
   /* Rename: small modal with one input; 1-64 chars, enforced by the
      backend too. */
-  function openRenameModal(agentId, name) {
+  function openRenameModal(agentId, name, location) {
     var back = document.createElement("div");
     back.className = "modal-backdrop";
     back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("rename_title")) + "</h2>" +
       '<div class="field"><label>' + esc(t("rename_name")) + '</label><input id="rn-name" maxlength="64" value="' + esc(name) + '"></div>' +
+      '<div class="field"><label>' + esc(t("location_label")) + '</label><input id="rn-location" maxlength="64" value="' + esc(location || "") + '"></div>' +
       '<div class="err" id="rn-err"></div>' +
       '<div class="modal-actions"><button class="btn btn-secondary" id="rn-cancel">' + esc(t("cancel")) + '</button>' +
       '<button class="btn btn-primary" id="rn-ok">' + esc(t("save")) + "</button></div></div>";
@@ -2013,7 +2117,7 @@
     $("#rn-ok", back).addEventListener("click", function () {
       var btn = $("#rn-ok", back); btn.disabled = true;
       var v = $("#rn-name", back).value.trim();
-      api("/api/hosts/" + encodeURIComponent(agentId), { method: "PUT", body: { name: v } })
+      api("/api/hosts/" + encodeURIComponent(agentId), { method: "PUT", body: { name: v, location: $("#rn-location", back).value.trim() } })
         .then(function () { close(); toast(t("rename_ok")); renderSettings(); })
         .catch(function (e) { btn.disabled = false; $("#rn-err", back).textContent = e.message; });
     });

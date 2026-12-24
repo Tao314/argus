@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.8"
+ARGUS_AGENT_SH_VERSION="0.2.9"
 
 VERBOSE=0
 case "${1:-}" in
@@ -643,6 +643,12 @@ done
 mv "$PREV.tmp" "$PREV"
 # shellcheck disable=SC2034
 eval "$(printf '%s\n' "$COLLECTED" | grep -E '^(cpu_pct|cpu_user_pct|cpu_system_pct|steal_pct|iowait_pct|mem_pct|mem_used_gb|mem_total_gb|swap_pct|swap_total_gb|load1|load5|load15|uptime_sec|net_rx_mbps|net_tx_mbps|disk_read_mbps|disk_write_mbps)=')"
+# Cumulative interface bytes (traffic column); raw counters already
+# collected for rate diffing, just also report them as-is.
+net_rx_bytes=$(printf '%s\n' "$COLLECTED" | sed -n 's/^net_rx=//p' | head -n 1)
+net_tx_bytes=$(printf '%s\n' "$COLLECTED" | sed -n 's/^net_tx=//p' | head -n 1)
+case "$net_rx_bytes" in ''|*[!0-9]*) net_rx_bytes=null ;; esac
+case "$net_tx_bytes" in ''|*[!0-9]*) net_tx_bytes=null ;; esac
 
 # --- disks (usage per mount) ------------------------------------------
 # df -P -k: filesystem 1024-blocks used available capacity mount.
@@ -947,7 +953,7 @@ TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 BATCH_ID="sh-$NOW-$$"
 PAYLOAD="$STATE_DIR/.payload.$$"
 cat > "$PAYLOAD" <<EOF
-{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"$OS_NAME","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"disks":$DISKS_JSON}]}
+{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"$OS_NAME","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"net_rx_bytes":$net_rx_bytes,"net_tx_bytes":$net_tx_bytes,"disks":$DISKS_JSON}]}
 EOF
 
 say "✓ 采集完成: CPU ${cpu_pct}% 内存 ${mem_pct}% Load $load1/$load5/$load15 网络 ↓${net_rx_mbps} ↑${net_tx_mbps} Mbps"
