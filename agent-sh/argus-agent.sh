@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.4"
+ARGUS_AGENT_SH_VERSION="0.2.5"
 
 VERBOSE=0
 case "${1:-}" in
@@ -621,6 +621,17 @@ CPU_THREADS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
 CPU_CORES=$(awk '/^core id/ { print $NF }' /proc/cpuinfo 2>/dev/null | sort -u | wc -l)
 CPU_CORES=$(printf '%s' "$CPU_CORES" | tr -d ' ')
 [ "$CPU_CORES" -gt 0 ] 2>/dev/null || CPU_CORES="$CPU_THREADS"
+# Hotplug CPUs (TV boxes) vanish from cpuinfo when offline, making
+# the core count flap 2/3/4. /sys/.../cpu/possible lists every CPU
+# the kernel can bring online ("0-3") — stable physical count.
+# Generic rule, every Linux; cpuinfo stays the fallback.
+POSSIBLE=$(awk -F, '{ n=0; for (i=1;i<=NF;i++) { if ($i ~ /-/) { split($i,a,"-"); n+=a[2]-a[1]+1 } else if ($i != "") n++ } print n }' \
+    /sys/devices/system/cpu/possible 2>/dev/null)
+case "$POSSIBLE" in ''|*[!0-9]*) POSSIBLE=0 ;; esac
+if [ "$POSSIBLE" -gt 0 ]; then
+    CPU_CORES="$POSSIBLE"
+    [ "$CPU_THREADS" -ge "$POSSIBLE" ] 2>/dev/null || CPU_THREADS="$POSSIBLE"
+fi
 CPU_MHZ=$(awk -F': ' '/^cpu MHz/ { printf "%.0f", $2; exit }' /proc/cpuinfo 2>/dev/null)
 if [ -z "$CPU_MHZ" ] && [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq ]; then
     khz=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)
