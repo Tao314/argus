@@ -1,5 +1,5 @@
 [Unit]
-Description=Argus centre (FastAPI)
+Description=Argus centre (Rust)
 After=network-online.target
 Wants=network-online.target
 
@@ -21,7 +21,9 @@ WorkingDirectory=/opt/argus
 # 只有想强制指定时才加 ARGUS_PUBLIC_URL=https://你的域名。
 # 未配 EnvironmentFile 时服务仍可启动（走 log mode 发码）。
 EnvironmentFile=-/etc/argus/argus.env
-ExecStart=/opt/argus/.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 7000
+# 现行 Rust 中心二进制（路径按实际部署改）；Python 兼容实现回滚时换回
+# ExecStart=/opt/argus/.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 7000
+ExecStart=/opt/argus/argus-server
 Restart=always
 RestartSec=5
 

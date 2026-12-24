@@ -41,7 +41,7 @@ from .status import (
     STATUS_ORDER, aggregate_disk, compute_status, is_excluded_disk_mount,
     p95, sanitize_rate_mbps, summarize,
 )
-from .version import APP_VERSION, get_desired_agent_version, rollout_percent
+from .version import APP_VERSION
 
 SESSION_TTL = timedelta(days=30)
 _GENERIC_LOGIN_FAIL = "邮箱或密码不正确"
@@ -63,24 +63,6 @@ def _iso_utc(dt):
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.isoformat()
 
-
-def _desired_version_for(agent_id: str, agent_version: str) -> str:
-    """Desired Agent version for one host, with stable-hash grayscale.
-
-    Rollout percent comes from ARGUS_ROLLOUT_PERCENT (default 100). The
-    hash is SHA-256(agent_id) so the same host always gets the same
-    answer; hosts outside this round are told to stay on their current
-    version (their own reported version, or the desired one when they
-    reported nothing usable)."""
-    desired = get_desired_agent_version()
-    pct = rollout_percent()
-    if pct >= 100:
-        return desired
-    if pct <= 0:
-        return agent_version or desired
-    import hashlib
-    bucket = int(hashlib.sha256(agent_id.encode()).hexdigest()[:8], 16) % 100
-    return desired if bucket < pct else (agent_version or desired)
 
 
 def _user_out(user: User) -> UserOut:
@@ -513,11 +495,13 @@ def report(agent_id: str, body: ReportBatch, request: Request,
     # report (and persists them locally). Sent on every response, even
     # for deleted / duplicate reports.
     sample_sec, report_sec = get_intervals(db, tenant)
+    sh_ver, sh_sha = _sh_agent_info()
     if host.deleted:
         # Deleted host: no points stored, tell the Agent to self-delete.
         db.commit()  # persist any bootstrap consumption above
         return {"accepted": False, "duplicate": False, "points_stored": 0,
-                "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+                "agent_token": issued,
+                "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
                 "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
                 "action": "delete"}
     existing = db.execute(
@@ -528,7 +512,8 @@ def report(agent_id: str, body: ReportBatch, request: Request,
     if existing is not None:
         db.commit()  # persist bootstrap consumption, not the duplicate points
         return {"accepted": True, "duplicate": True, "points_stored": 0,
-                "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+                "agent_token": issued,
+                "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
                 "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
                 "action": "none"}
     now = datetime.now(timezone.utc)
@@ -599,15 +584,12 @@ def report(agent_id: str, body: ReportBatch, request: Request,
     # threshold (3 x report interval) follows the global setting.
     host.sample_interval_sec = sample_sec
     host.report_interval_sec = report_sec
-    if body.upgrade_status.startswith("upgrade_failed:"):
-        # The Agent rolled back after a bad upgrade; keep the event so
-        # the operator can see it in the host list/detail.
-        host.upgrade_status = body.upgrade_status
     host.restart_count = body.restart_count
     host.spool_backlog = body.spool_backlog
     db.commit()
     return {"accepted": True, "duplicate": False, "points_stored": stored,
-            "agent_token": issued, "desired_version": _desired_version_for(agent_id, body.agent_version),
+            "agent_token": issued,
+            "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
             "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "none"}
 
@@ -773,7 +755,6 @@ def list_hosts(db: Session = Depends(get_session),
             "load15": latest["load15"] if latest else None,
             "uptime_sec": latest["uptime_sec"] if latest else None,
             "agent_version": host.agent_version,
-            "upgrade_status": host.upgrade_status,
             # Overview table columns: IP + Swap + disk I/O live in the
             # row / second row; the Agent never reports a total process
             # count or cumulative traffic, so those are not here.
@@ -851,7 +832,6 @@ def host_detail(agent_id: str, db: Session = Depends(get_session),
         "arch": host.arch, "status": status,
         "metric_scope": host.metric_scope,
         "agent_version": host.agent_version,
-        "upgrade_status": host.upgrade_status,
         "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
         "last_report_at": _iso_utc(host.last_report_at),
         "last_report_ip": host.last_report_ip or None,
@@ -1113,13 +1093,31 @@ def public_page(token: str, db: Session = Depends(get_session)):
 
 
 # --- 静态托管：API 路由之后、静态挂载之前注册，勿调顺序 ---
-# /install.sh 与 /install.ps1 必须先于 StaticFiles 挂载，否则会被静态
+# /install-sh.sh 与 /agent.sh 必须先于 StaticFiles 挂载，否则会被静态
 # 文件抢走；根路径 / 同理。安装命令仍走 security.install_command，
 # 中心地址运行时自动从请求里取（Host 头 + X-Forwarded-Proto），不写死，
 # ARGUS_PUBLIC_URL 只在需要强制指定时才配。
 _ROOT_DIR = Path(__file__).resolve().parent.parent
 _WEB_DIR = _ROOT_DIR / "web"
 _SCRIPTS_DIR = _ROOT_DIR / "scripts"
+_AGENT_SH = _ROOT_DIR / "agent-sh" / "argus-agent.sh"
+
+
+def _sh_agent_info() -> tuple[str, str]:
+    """sh Agent script version + SHA-256, mirroring the Rust centre:
+    version parsed from the ARGUS_AGENT_SH_VERSION line, hash over the
+    exact bytes. The sh Agent auto-updates against these two values."""
+    try:
+        data = _AGENT_SH.read_bytes()
+    except OSError:
+        return "", ""
+    version = ""
+    for line in data.decode("utf-8", "replace").splitlines():
+        if line.startswith("ARGUS_AGENT_SH_VERSION="):
+            version = line.split("=", 1)[1].strip().strip('"')
+            break
+    import hashlib
+    return version, hashlib.sha256(data).hexdigest()
 
 
 @app.get("/")
@@ -1130,24 +1128,32 @@ def index():
     # 前端另一路在做；web/ 为空时也不报错，只给一句提示。
     return PlainTextResponse(
         "Argus 中心端已运行，前端尚未部署（web/index.html 不存在）。"
-        "API 见 /api/version、/api/hosts，安装脚本见 /install.sh、/install.ps1。"
+        "API 见 /api/version、/api/hosts，安装脚本见 /install-sh.sh。"
     )
 
 
-@app.get("/install.sh")
-def install_sh():
-    path = _SCRIPTS_DIR / "install.sh"
+@app.get("/install-sh.sh")
+def install_sh_agent():
+    path = _SCRIPTS_DIR / "install-sh.sh"
     if not path.is_file():
-        raise HTTPException(status_code=404, detail="install.sh not found")
-    return FileResponse(path, media_type="text/x-sh", filename="install.sh")
+        raise HTTPException(status_code=404, detail="install-sh.sh not found")
+    return FileResponse(path, media_type="text/x-sh", filename="install-sh.sh")
 
 
-@app.get("/install.ps1")
-def install_ps1():
-    path = _SCRIPTS_DIR / "install.ps1"
-    if not path.is_file():
-        raise HTTPException(status_code=404, detail="install.ps1 not found")
-    return FileResponse(path, media_type="text/plain", filename="install.ps1")
+@app.get("/agent.sh")
+def agent_sh():
+    if not _AGENT_SH.is_file():
+        raise HTTPException(status_code=404, detail="agent.sh not found")
+    return FileResponse(_AGENT_SH, media_type="text/x-sh",
+                        filename="argus-agent.sh")
+
+
+@app.get("/api/agent-sh/version")
+def api_agent_sh_version():
+    version, sha256 = _sh_agent_info()
+    if not version:
+        raise HTTPException(status_code=404, detail="agent.sh not found")
+    return {"version": version, "sha256": sha256}
 
 
 # 静态前端放最后：只兜底 web/ 下的真实文件；未知 API 路径仍 404

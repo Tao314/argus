@@ -1,3 +1,5 @@
+> 现状注（2026-12-24）：Go 客户端已移除，现为 sh 客户端（双 cron 30 秒）；本文为历史记录，正文不逐句更新。
+
 # Argus 服务端 Rust 重写：端点兼容清单与黑盒测试适配方案
 
 > 子任务 A 产出（只写文档）。依据：`server/*.py` 全部（app/db/models/schemas/security/

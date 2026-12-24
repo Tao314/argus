@@ -231,7 +231,7 @@ def test_public_page():
            if h["agent_id"] == reg["agent_id"]][0]
     assert row["name"] == "vps-public" and row["status"] == "Offline"
     for forbidden in ("last_report_ip", "agent_version", "processes",
-                      "cpu_cores", "cpu_model", "upgrade_status"):
+                      "cpu_cores", "cpu_model"):
         assert forbidden not in row, forbidden
     # After a report the public row carries the latest batch's points
     # (same shape as the overview) so the public card can play back
@@ -247,7 +247,7 @@ def test_public_page():
     assert [p["disk_pct"] for p in row["points"]] == [20.0, 21.0, 22.0]
     assert [round(p["load1"], 2) for p in row["points"]] == [0.1, 0.2, 0.3]
     for forbidden in ("last_report_ip", "agent_version", "processes",
-                      "cpu_cores", "cpu_model", "upgrade_status"):
+                      "cpu_cores", "cpu_model"):
         assert forbidden not in row, forbidden
     # The public page itself loads without login.
     r = client.get(f"/public/{token}")

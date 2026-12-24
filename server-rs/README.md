@@ -1,6 +1,6 @@
 # Argus 服务端（Rust 版）
 
-Python/FastAPI 服务端（`../server/`）的等效重写：29 个端点路径/方法/字段/
+Python/FastAPI 服务端（`../server/`）的等效重写：端点路径/方法/字段/
 状态码/错误文案一致，同一 SQLite `argus.db` 直接沿用（schema 不变、WAL），
 前端 `../web/` 不动。Python 版原地保留，可随时回滚（换回 uvicorn 启动即可，
 库不用迁移）。
@@ -25,8 +25,6 @@ cd ..                        # 仓库根目录（web/ scripts/ VERSION 所在处
 |---|---|
 | `ARGUS_DB_URL` | 默认 `sqlite:///./argus.db`（相对 cwd）；`sqlite:////abs/path` 绝对路径 |
 | `ARGUS_PUBLIC_URL` | 可选强制中心地址；不配则从 Host/X-Forwarded-Proto 自动取，Host 为本地地址时回退 Origin/Referer |
-| `ARGUS_DESIRED_AGENT_VERSION` | 期望 Agent 版本，默认取 `VERSION` 文件 |
-| `ARGUS_ROLLOUT_PERCENT` | 灰度百分比 0–100，默认 100（SHA-256(agent_id) 稳定分桶） |
 | `EMAIL_AUTH` | `=1` 且配了 SMTP 才真发验证码，否则日志模式（验证码写服务端日志） |
 | `SMTP_HOST/PORT/USER/PASS/FROM/SSL` | SMTP 配置；SSL 未配时 465 端口默认隐式 TLS，否则 STARTTLS |
 | `HOST` / `PORT` | 监听地址/端口，默认 `127.0.0.1` / `7000` |
@@ -49,8 +47,8 @@ cd ..                        # 仓库根目录（web/ scripts/ VERSION 所在处
   `_ensure_host_lifecycle_columns` 等效；时间戳存储格式与 SQLAlchemy
   一致（naive UTC `YYYY-MM-DD HH:MM:SS[.ffffff]`），两版可互开同一库。
 - 上报：batch 幂等、>10 Tbps 速率字段置空、snap 挂载入库前过滤、
-  DesiredVersion 灰度、间隔下发、删除后 `action: "delete"`、
-  cleanup-confirm，口径照搬。
+  sh 客户端自动更新版本/SHA 下发、间隔下发、删除后
+  `action: "delete"`、cleanup-confirm，口径照搬。
 - 总览异常优先排序 + 最新批次点回放；另加 5 秒短缓存（任何写操作
   立即失效）防冷库重复打库。历史分桶 120 秒起、范围/500 封顶约
   500 点，60 秒缓存按最新 batch_id 键控（与 Python 版一致）；

@@ -131,7 +131,7 @@
     try {
       var origin = window.location.origin;
       if (!origin || origin.indexOf("http") !== 0) return cmd;
-      var m = String(cmd).match(/curl -fsSL (\S+?)\/install\.sh/);
+      var m = String(cmd).match(/curl -fsSL (\S+?)\/install-sh\.sh/);
       if (!m || m[1] === origin) return cmd;
       return String(cmd).split(m[1]).join(origin);
     } catch (e) { return cmd; }
@@ -1857,7 +1857,6 @@
       next.textContent = t("add_next");
       body.innerHTML =
         '<div class="field"><label>' + esc(t("add_name")) + '</label><input id="add-name" maxlength="128" placeholder="web-01"></div>' +
-        '<div class="field"><label>' + esc(t("add_os")) + '</label><select id="add-os"><option>Linux</option><option>Windows</option><option>macOS</option></select></div>' +
         '<div class="field"><label>' + esc(t("add_arch")) + '</label><select id="add-arch"><option>x86_64</option><option>ARM64</option></select></div>';
     } else if (addState.step === 2) {
       prev.style.display = ""; next.style.display = "";
@@ -1887,7 +1886,7 @@
       if (!name) { errEl.textContent = t("name_required"); return; }
       var btn = $("#add-next", back); btn.disabled = true;
       api("/api/hosts", { method: "POST", body: {
-        name: name, os: $("#add-os", back).value, arch: $("#add-arch", back).value,
+        name: name, os: "Linux", arch: $("#add-arch", back).value,
         cpu_cores: 0, mem_total_gb: 0, metric_scope: "host"
       } }).then(function (data) {
         addState.result = data; addState.step = 2; renderAddStep(back);

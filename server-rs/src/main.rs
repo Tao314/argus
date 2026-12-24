@@ -1,9 +1,8 @@
 //! Argus centre server, Rust rewrite.
 //!
 //! Drop-in replacement for the Python/FastAPI server (server/):
-//! same 29 endpoints, same SQLite argus.db, same env vars
-//! (ARGUS_DB_URL, ARGUS_PUBLIC_URL, ARGUS_DESIRED_AGENT_VERSION,
-//! ARGUS_ROLLOUT_PERCENT, EMAIL_AUTH, SMTP_*, HOST, PORT).
+//! same endpoints, same SQLite argus.db, same env vars
+//! (ARGUS_DB_URL, ARGUS_PUBLIC_URL, EMAIL_AUTH, SMTP_*, HOST, PORT).
 //! Listens on 127.0.0.1:7000 by default (HOST/PORT override),
 //! behind the same nginx reverse proxy. The Python server stays in
 //! place for rollback; web/ is served unchanged.
@@ -112,11 +111,9 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/public/{token}/hosts", get(handlers::public_hosts))
         .route("/public/{token}", get(handlers::public_page))
         .route("/", get(handlers::index))
-        .route("/install.sh", get(handlers::install_sh))
         .route("/install-sh.sh", get(handlers::install_sh_agent))
         .route("/agent.sh", get(handlers::agent_sh))
         .route("/api/agent-sh/version", get(handlers::api_agent_sh_version))
-        .route("/install.ps1", get(handlers::install_ps1))
         // Static web/ fallback last, like the StaticFiles mount.
         .fallback(handlers::static_fallback)
         .method_not_allowed_fallback(|| async {

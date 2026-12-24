@@ -23,16 +23,22 @@ def test_root_200():
 
 
 def test_install_sh_200_and_has_centre_flag():
-    r = client.get("/install.sh")
+    r = client.get("/install-sh.sh")
     assert r.status_code == 200, r.text
     assert "--centre" in r.text
     assert "text/x-sh" in r.headers["content-type"]
 
 
-def test_install_ps1_200():
-    r = client.get("/install.ps1")
+def test_agent_sh_200():
+    r = client.get("/agent.sh")
     assert r.status_code == 200, r.text
-    assert "Centre" in r.text
+    assert "ARGUS_AGENT_SH_VERSION=" in r.text
+    assert "text/x-sh" in r.headers["content-type"]
+
+
+def test_old_install_paths_404():
+    assert client.get("/install.sh").status_code == 404
+    assert client.get("/install.ps1").status_code == 404
 
 
 def test_unknown_api_path_still_404():

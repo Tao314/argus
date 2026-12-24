@@ -2,25 +2,37 @@
 
 VPS 监控器：多用户 SaaS，目标每用户至少 20 台客户机。
 
-- **Agent**：Go 单二进制，10 秒采样（可调 2 秒），2 分钟一批上报（12 个真实点）；原始采样点必传，前端在相邻真实点之间按 1 秒步进插值显示，每秒一跳。
-- **中心端**：FastAPI + SQLite（v1.0），v1.1 换 PostgreSQL；多租户数据模型从第一天做（`tenant_id` 全表），v1.0 只做单用户体验，不做计费。
-- **安装**：网页添加机器生成 Agent ID + 一次性 Token，一条命令跑完自动注册；兼容 Debian/Ubuntu、CentOS/Rocky、Windows、macOS，x86_64 + ARM64；OpenWrt 路由器可单独编对应架构版。
-- **展示**：总览轻卡片（CPU/内存/磁盘/网络/Load，异常优先），详情分区展开；动静结合：上面当前值按 1 秒步进插值动（真实采样 10 秒），下面历史曲线 / Avg / Max / 阈值线 / 事件标记静，全页共享 1h / 24h / 7d。
+- **Agent**：纯 POSIX sh 脚本（BusyBox ash 兼容），无常驻进程、无二进制；
+  双 cron 错开 30 秒各跑一次，每次采一个点上报后退出。原始采样点必传，
+  前端在相邻真实点之间按 1 秒步进插值显示，每秒一跳。
+- **中心端**：Rust（`server-rs/`，axum + SQLite）为现行实现；Python/FastAPI
+  版（`server/`）为等效兼容实现原地保留，可回滚，同一 `argus.db`、同一
+  7000 端口。多租户数据模型从第一天做（`tenant_id` 全表）。
+- **安装**：网页添加机器生成 Agent ID + 一次性 Token，一条命令跑完自动
+  注册并装好双 cron；只支持 Linux（含 OpenWrt 等 BusyBox 环境），
+  架构无关。安装带七步自检，失败明确报原因与下一步。
+- **展示**：总览轻卡片（CPU/内存/磁盘/网络/Load，异常优先），详情分区展开；动静结合：上面当前值按 1 秒步进插值动（真实采样 30 秒），下面历史曲线 / Avg / Max / 阈值线 / 事件标记静，全页共享 1h / 24h / 7d。
 - **公开页**：可设置登录可见（默认）或公开可见，方便公开展示；公开页只给状态与基础指标。
 - **告警**：阈值 + 持续 3 分钟防抖、恢复通知、30 分钟去重；Telegram + Email；防抖、去重间隔、限流均可调。
-- **Agent 韧性**：单个采集模块失效不能拖垮整个 Agent；上报目标机配置 + 失效模块，后台修好后自动更新修复；自动升级带灰度与回滚。
+- **Agent 韧性**：单个采集模块失效不能拖垮整次上报；上报失败落 spool
+  补报；脚本自动更新带 SHA-256 校验、语法检查、原子替换与 `.bak` 回滚，
+  版本只升不降。
 - **每台功能启用率**：分母只算该系统适用的模块，分子是正常工作的模块。
 
-完整方案见 `docs/plan.md`，展示方案见 `docs/display.md`。
+完整方案见 `docs/plan.md`，展示方案见 `docs/display.md`（均为历史设计
+记录，现状以本文件与各目录 README 为准）。
 
 ## 目录
 
 ```
-server/   中心端 FastAPI + SQLite
-agent/    Go Agent（gopsutil）
-web/      前端：总览 / 详情 / 检查 / 告警 / 设置
-scripts/  安装脚本、发版脚本
-docs/     方案与设计文档
+server-rs/  中心端 Rust 实现（现行）
+server/     中心端 Python/FastAPI 兼容实现（回滚用）
+agent-sh/   sh Agent（argus-agent.sh）
+web/        前端：总览 / 详情 / 检查 / 告警 / 设置
+scripts/    安装脚本（install-sh.sh）、nginx 样例、systemd 单元
+tests/      Python 端 pytest
+docs/       历史方案与 Rust 改版记录
+VERSION     中心版本源（当前 0.1.2）
 ```
 
 ## 状态
@@ -29,14 +41,32 @@ v0.1.2：计数器重置速率尖峰修复（网络/磁盘 I/O 差分下溢）�
 v0.1.1：总览每秒一跳（1 秒插值）、详情页历史曲线 + Server Info、采样 10 秒/上报 2 分钟（仅管理员可改）、安装命令域名与 SHA 校验修复。
 v0.1.0：初始骨架，v1.0 开发中（约 20–30 个工作日，见 `docs/plan.md`）。
 
-## 安装（v1.0 落地后）
+曾用 Go 版 Agent，已于 2026-12-24 彻底移除，现客户端只有 sh 版。
 
-在 Argus 后台添加服务器，复制生成的安装命令到目标机上跑一次即可，Agent 自己从 GitHub Releases 下载、注册、上线。
+## 安装 Agent
+
+在 Argus 后台添加服务器，复制生成的一条命令到目标机上跑一次即可：
+
+```bash
+curl -fsSL https://你的域名/install-sh.sh | sh -s -- --centre https://你的域名 <agent-id> <token>
+```
+
+脚本从中心下载 `agent.sh`、校验、写配置、装双 cron 并首跑自检；
+之后每次上报中心下发最新脚本版本与 SHA，Agent 自动更新。
 
 ## 运行
 
+Rust 中心（现行）：
+
 ```bash
-uvicorn server.app:app --host 127.0.0.1 --port 7000
+cd server-rs && cargo build --release && cd ..
+./server-rs/target/release/argus-server
+```
+
+Python 兼容实现（回滚）：
+
+```bash
+.venv/bin/uvicorn server.app:app --host 127.0.0.1 --port 7000
 ```
 
 中心端监听 **7000** 端口（`PORT` 环境变量可改），反代到 `127.0.0.1:7000`。
@@ -46,6 +76,8 @@ uvicorn server.app:app --host 127.0.0.1 --port 7000
 ```bash
 git clone https://github.com/Tao314/argus.git
 cd argus
+# Rust 中心：cargo build --release（见 server-rs/README.md）
+# Python 兼容实现才需要：
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ```
@@ -67,7 +99,8 @@ EMAIL_AUTH=1
 `EMAIL_AUTH=1` 且配了 SMTP 才真发注册验证码，否则只写日志（log mode）。
 
 systemd 启动（单元文件见 `scripts/systemd/argus.service`，`WorkingDirectory`
-与 `ExecStart` 里的 `/opt/argus` 按实际部署路径改）：
+与 `ExecStart` 里的 `/opt/argus` 按实际部署路径改；现行部署 ExecStart
+指向 Rust 二进制）：
 
 ```bash
 sudo cp scripts/systemd/argus.service /etc/systemd/system/argus.service

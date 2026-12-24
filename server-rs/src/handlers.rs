@@ -1,4 +1,4 @@
-//! HTTP handlers: all 29 endpoints, behaviour-compatible with
+//! HTTP handlers: all endpoints, behaviour-compatible with
 //! server/app.py (paths, methods, fields, status codes, error text).
 
 use std::collections::HashMap;
@@ -20,7 +20,6 @@ use crate::security::{self, Headers};
 use crate::settings;
 use crate::status;
 use crate::timeutil;
-use crate::version;
 use crate::AppState;
 
 // ---------- errors / responses ----------
@@ -344,7 +343,6 @@ pub struct Host {
     pub bootstrap_used: bool,
     pub agent_token_hash: String,
     pub agent_version: String,
-    pub upgrade_status: String,
     pub restart_count: i64,
     pub spool_backlog: i64,
     pub report_interval_sec: i64,
@@ -358,7 +356,7 @@ pub struct Host {
 
 const HOST_COLS: &str = "id, tenant_id, agent_id, name, os, arch, cpu_cores, mem_total_gb, \
     metric_scope, hostname, cpu_model, cpu_threads, cpu_mhz, swap_total_gb, last_report_ip, \
-    bootstrap_token_hash, bootstrap_used, agent_token_hash, agent_version, upgrade_status, \
+    bootstrap_token_hash, bootstrap_used, agent_token_hash, agent_version, \
     restart_count, spool_backlog, report_interval_sec, sample_interval_sec, last_report_at, \
     deleted, deleted_at, cleanup_confirmed, created_at";
 
@@ -383,16 +381,15 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         bootstrap_used: r.get::<_, i64>(16)? != 0,
         agent_token_hash: r.get(17)?,
         agent_version: r.get(18)?,
-        upgrade_status: r.get(19)?,
-        restart_count: r.get(20)?,
-        spool_backlog: r.get(21)?,
-        report_interval_sec: r.get(22)?,
-        sample_interval_sec: r.get(23)?,
-        last_report_at: r.get(24)?,
-        deleted: r.get::<_, i64>(25)? != 0,
-        deleted_at: r.get(26)?,
-        cleanup_confirmed: r.get::<_, i64>(27)? != 0,
-        created_at: r.get(28)?,
+        restart_count: r.get(19)?,
+        spool_backlog: r.get(20)?,
+        report_interval_sec: r.get(21)?,
+        sample_interval_sec: r.get(22)?,
+        last_report_at: r.get(23)?,
+        deleted: r.get::<_, i64>(24)? != 0,
+        deleted_at: r.get(25)?,
+        cleanup_confirmed: r.get::<_, i64>(26)? != 0,
+        created_at: r.get(27)?,
     })
 }
 
@@ -909,10 +906,10 @@ pub async fn register_host(
             "INSERT INTO hosts (tenant_id, agent_id, name, os, arch, cpu_cores, mem_total_gb,
                 metric_scope, hostname, cpu_model, cpu_threads, cpu_mhz, swap_total_gb,
                 last_report_ip, bootstrap_token_hash, bootstrap_used, agent_token_hash,
-                agent_version, upgrade_status, restart_count, spool_backlog,
+                agent_version, restart_count, spool_backlog,
                 report_interval_sec, sample_interval_sec, last_report_at, deleted,
                 deleted_at, cleanup_confirmed, created_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'','',0,0,0,'',?9,0,'','','',0,0,120,10,NULL,0,NULL,0,?10)",
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,'','',0,0,0,'',?9,0,'','',0,0,120,10,NULL,0,NULL,0,?10)",
             params![
                 tenant, agent_id, name, os, arch, cpu_cores, mem_total_gb,
                 metric_scope, security::token_hash(&token), timeutil::now_db()
@@ -985,7 +982,6 @@ pub async fn report(
     let batch_id = req_str(&m, "batch_id", 1, 64)?;
     let agent_version = opt_str(&m, "agent_version", "")?;
     let restart_count = opt_int(&m, "restart_count", 0)?;
-    let upgrade_status = opt_str(&m, "upgrade_status", "")?;
     let spool_backlog = opt_int(&m, "spool_backlog", 0)?;
     // points (<=120), pydantic-validated.
     let points_raw = match m.get("points") {
@@ -1065,7 +1061,6 @@ pub async fn report(
     };
 
     let agent_token = h.get("x-agent-token").cloned().unwrap_or_default();
-    let desired = version::desired_version_for(&agent_id, &agent_version, &state.version);
     let (sh_ver, sh_sha) = sh_agent_info(&state.root);
 
     let mut conn = state.db.lock().unwrap();
@@ -1078,7 +1073,7 @@ pub async fn report(
         invalidate_overview(&state);
         return json_ok(json!({
             "accepted": false, "duplicate": false, "points_stored": 0,
-            "agent_token": issued, "desired_version": desired,
+            "agent_token": issued,
             "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
             "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "delete",
@@ -1095,7 +1090,7 @@ pub async fn report(
         persist_bootstrap(&conn, &host, &issued);
         return json_ok(json!({
             "accepted": true, "duplicate": true, "points_stored": 0,
-            "agent_token": issued, "desired_version": desired,
+            "agent_token": issued,
             "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
             "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
             "action": "none",
@@ -1195,22 +1190,17 @@ pub async fn report(
         } else {
             agent_version.clone()
         };
-        let new_upgrade_status = if upgrade_status.starts_with("upgrade_failed:") {
-            upgrade_status.clone()
-        } else {
-            host.upgrade_status.clone()
-        };
         tx.execute(
             "UPDATE hosts SET last_report_at=?1, agent_version=?2, last_report_ip=?3,
                 hostname=?4, cpu_model=?5, cpu_cores=?6, cpu_threads=?7, cpu_mhz=?8,
                 mem_total_gb=?9, swap_total_gb=?10, sample_interval_sec=?11,
-                report_interval_sec=?12, upgrade_status=?13, restart_count=?14,
-                spool_backlog=?15
-             WHERE id=?16",
+                report_interval_sec=?12, restart_count=?13,
+                spool_backlog=?14
+             WHERE id=?15",
             params![
                 now_db, new_agent_version, report_ip, hostname, cpu_model, hi_cores,
                 cpu_threads, cpu_mhz, hi_mem, swap_total, sample_sec, report_sec,
-                new_upgrade_status, restart_count, spool_backlog, host.id
+                restart_count, spool_backlog, host.id
             ],
         )
         .map_err(|e| err(500, &e.to_string()))?;
@@ -1228,7 +1218,7 @@ pub async fn report(
     invalidate_overview(&state);
     json_ok(json!({
         "accepted": true, "duplicate": false, "points_stored": stored,
-        "agent_token": issued, "desired_version": desired,
+        "agent_token": issued,
         "sh_agent_version": sh_ver, "sh_agent_sha256": sh_sha,
         "sample_interval_sec": sample_sec, "report_interval_sec": report_sec,
         "action": "none",
@@ -1401,7 +1391,6 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
             "load15": latest.get("load15").cloned().unwrap_or(Value::Null),
             "uptime_sec": latest.get("uptime_sec").cloned().unwrap_or(Value::Null),
             "agent_version": host.agent_version,
-            "upgrade_status": host.upgrade_status,
             "last_report_ip": opt_nonempty(&host.last_report_ip),
             "swap_pct": latest.get("swap_pct").cloned().unwrap_or(Value::Null),
             "disk_read_mbps": latest.get("disk_read_mbps").cloned().unwrap_or(Value::Null),
@@ -1542,7 +1531,6 @@ pub async fn host_detail(
         "arch": host.arch, "status": status,
         "metric_scope": host.metric_scope,
         "agent_version": host.agent_version,
-        "upgrade_status": host.upgrade_status,
         "restart_count": host.restart_count, "spool_backlog": host.spool_backlog,
         "last_report_at": iso_utc(&host.last_report_at),
         "last_report_ip": opt_nonempty(&host.last_report_ip),
@@ -1948,29 +1936,13 @@ pub async fn index(State(state): State<Arc<AppState>>) -> ApiResult {
     }
     let mut resp = Response::new(axum::body::Body::from(
         "Argus 中心端已运行，前端尚未部署（web/index.html 不存在）。\
-         API 见 /api/version、/api/hosts，安装脚本见 /install.sh、/install.ps1。",
+         API 见 /api/version、/api/hosts，安装脚本见 /install-sh.sh。",
     ));
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         "text/plain; charset=utf-8".parse().unwrap(),
     );
     Ok(resp)
-}
-
-pub async fn install_sh(State(state): State<Arc<AppState>>) -> ApiResult {
-    let path = state.root.join("scripts/install.sh");
-    if !path.is_file() {
-        return Err(err(404, "install.sh not found"));
-    }
-    serve_file(&path, "text/x-sh; charset=utf-8", Some("install.sh"))
-}
-
-pub async fn install_ps1(State(state): State<Arc<AppState>>) -> ApiResult {
-    let path = state.root.join("scripts/install.ps1");
-    if !path.is_file() {
-        return Err(err(404, "install.ps1 not found"));
-    }
-    serve_file(&path, "text/plain; charset=utf-8", Some("install.ps1"))
 }
 
 /// sh agent script served by the centre itself: version parsed from
