@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.9"
+ARGUS_AGENT_SH_VERSION="0.2.10"
 
 VERBOSE=0
 case "${1:-}" in
@@ -742,7 +742,7 @@ if [ -z "$CPU_MHZ" ]; then
     tsc=$(sysctl -n machdep.tsc_freq 2>/dev/null)
     case "$tsc" in ''|*[!0-9]*) CPU_MHZ=0 ;; *) CPU_MHZ=$((tsc / 1000000)) ;; esac
 fi
-OS_ID="freebsd"; OS_VER=$(uname -r 2>/dev/null)
+OS_ID="freebsd"; OS_VER=$(uname -r 2>/dev/null | cut -d- -f1); OS_DISTRO="FreeBSD $OS_VER"
 else
 CPU_MODEL=$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
 [ -n "$CPU_MODEL" ] || CPU_MODEL=$(awk -F': ' '/^(Model|Hardware)/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
@@ -767,11 +767,18 @@ if [ -z "$CPU_MHZ" ] && [ -f /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_fr
     CPU_MHZ=$((khz / 1000))
 fi
 [ -n "$CPU_MHZ" ] || CPU_MHZ=0
-OS_ID=""; OS_VER=""
+OS_ID=""; OS_VER=""; OS_DISTRO=""
 if [ -f /etc/os-release ]; then
     OS_ID=$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"')
     OS_VER=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n 1 | tr -d '"')
+    OS_DISTRO=$(sed -n 's/^NAME=//p' /etc/os-release | head -n 1 | tr -d '"')
+    OS_DISTRO=${OS_DISTRO% GNU/Linux}; OS_DISTRO=${OS_DISTRO% Linux}
+elif command -v getprop >/dev/null 2>&1; then
+    OS_ID="android"; OS_VER=$(getprop ro.build.version.release 2>/dev/null); OS_DISTRO="Android"
 fi
+# Display version: major.minor at most (Debian 13, Alpine 3.20, OpenWrt 24.10).
+OS_VER_SHORT=$(printf '%s' "$OS_VER" | awk -F. 'NF>2{print $1"."$2; next} {print}')
+[ -n "$OS_DISTRO" ] && [ -n "$OS_VER_SHORT" ] && OS_DISTRO="$OS_DISTRO $OS_VER_SHORT"
 fi
 json_escape() {
     printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
@@ -953,7 +960,7 @@ TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 BATCH_ID="sh-$NOW-$$"
 PAYLOAD="$STATE_DIR/.payload.$$"
 cat > "$PAYLOAD" <<EOF
-{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"$OS_NAME","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"net_rx_bytes":$net_rx_bytes,"net_tx_bytes":$net_tx_bytes,"disks":$DISKS_JSON}]}
+{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"$OS_NAME","os_distro":"$(json_escape "$OS_DISTRO")","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"net_rx_bytes":$net_rx_bytes,"net_tx_bytes":$net_tx_bytes,"disks":$DISKS_JSON}]}
 EOF
 
 say "✓ 采集完成: CPU ${cpu_pct}% 内存 ${mem_pct}% Load $load1/$load5/$load15 网络 ↓${net_rx_mbps} ↑${net_tx_mbps} Mbps"

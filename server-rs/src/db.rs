@@ -88,6 +88,7 @@ CREATE TABLE IF NOT EXISTS hosts (
     location_manual BOOLEAN NOT NULL DEFAULT 0,
     net_rx_bytes INTEGER,
     net_tx_bytes INTEGER,
+    os_distro VARCHAR(64) NOT NULL DEFAULT '',
     PRIMARY KEY (id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ix_hosts_agent_id ON hosts (agent_id);
@@ -258,6 +259,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
         ("location_manual", "ALTER TABLE hosts ADD COLUMN location_manual BOOLEAN NOT NULL DEFAULT 0"),
         ("net_rx_bytes", "ALTER TABLE hosts ADD COLUMN net_rx_bytes INTEGER"),
         ("net_tx_bytes", "ALTER TABLE hosts ADD COLUMN net_tx_bytes INTEGER"),
+        ("os_distro", "ALTER TABLE hosts ADD COLUMN os_distro VARCHAR(64) NOT NULL DEFAULT ''"),
     ])?;
     ensure_columns(conn, "metric_points", &[
         ("cpu_user_pct", "ALTER TABLE metric_points ADD COLUMN cpu_user_pct FLOAT"),

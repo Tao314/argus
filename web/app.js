@@ -524,7 +524,7 @@
     return s + " 秒";
   }
   function systemText(h) {
-    var s = h.os || "";
+    var s = h.os_distro || h.os || "";
     if (h.metric_scope === "container") s += (s ? " · " : "") + t("scope_container_short");
     return s || "—";
   }
@@ -584,7 +584,7 @@
   // omitted, never shown as N/A; an empty spec drops the whole line.
   function specText(h) {
     var parts = [];
-    if (h.os) parts.push(h.os);
+    if (h.os_distro || h.os) parts.push(h.os_distro || h.os);
     if (h.cpu_cores) parts.push(h.cpu_cores + " vCPU");
     if (h.mem_total_gb) parts.push(fmtNum(h.mem_total_gb, " GB"));
     if (h.metric_scope === "container") parts.push(t("scope_container"));
@@ -609,7 +609,7 @@
     if (cpuSpec) items.push('<span class="x-item">' + esc(t("cpu_cores")) + " <b>" + esc(cpuSpec) + "</b></span>");
     if (h.mem_total_gb) items.push('<span class="x-item">' + esc(t("mem_total")) + " <b>" + fmtNum(h.mem_total_gb, " GB") + "</b></span>");
     if (h.disk_total_gb) items.push('<span class="x-item">' + esc(t("disk_total")) + " <b>" + fmtNum(h.disk_total_gb, " GB") + "</b></span>");
-    var sys = (h.os || "") + (h.arch ? " · " + h.arch : "");
+    var sys = (h.os_distro || h.os || "") + (h.arch ? " · " + h.arch : "");
     if (sys) items.push('<span class="x-item">' + esc(sys) + "</span>");
     var acts = '<span class="x-actions">' +
       '<button class="btn btn-secondary btn-xs" data-act="reissue">' + esc(t("reissue_install")) + "</button>" +
@@ -1727,7 +1727,7 @@
       field(t("agent_version"), d.agent_version || null) +
       "</div></div>" +
       '<div class="si-group"><h3>' + esc(t("si_system")) + "</h3><div class='kv'>" +
-      field(t("os_arch"), (d.os || "") + (d.arch ? " / " + d.arch : "") || null) +
+      field(t("os_arch"), (d.os_distro || d.os || "") + (d.arch ? " / " + d.arch : "") || null) +
       field(t("uptime"), fmtUptime(L.uptime_sec)) +
       field(t("ip_address"), d.last_report_ip || null) +
       field(t("cpu_model"), hi.cpu_model || null) +
@@ -1798,7 +1798,7 @@
     var isWin = (d.os || "").toLowerCase().indexOf("win") !== -1;
     $("#detail-name").textContent = d.name || d.agent_id;
     $("#detail-status").innerHTML = statusBadge(d.status);
-    var sub = [d.last_report_ip, (d.os || "") + (d.arch ? " · " + d.arch : ""),
+    var sub = [d.last_report_ip, (d.os_distro || d.os || "") + (d.arch ? " · " + d.arch : ""),
                d.agent_version ? "Agent " + d.agent_version : ""].filter(function (x) { return x; });
     $("#detail-sub").textContent = sub.join("  ·  ");
     var charts = "";

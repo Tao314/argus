@@ -357,6 +357,7 @@ pub struct Host {
     pub location_manual: bool,
     pub net_rx_bytes: Option<i64>,
     pub net_tx_bytes: Option<i64>,
+    pub os_distro: String,
 }
 
 const HOST_COLS: &str = "id, tenant_id, agent_id, name, os, arch, cpu_cores, mem_total_gb, \
@@ -364,7 +365,7 @@ const HOST_COLS: &str = "id, tenant_id, agent_id, name, os, arch, cpu_cores, mem
     bootstrap_token_hash, bootstrap_used, agent_token_hash, agent_version, \
     restart_count, spool_backlog, report_interval_sec, sample_interval_sec, last_report_at, \
     deleted, deleted_at, cleanup_confirmed, created_at, location, location_ip, \
-    location_manual, net_rx_bytes, net_tx_bytes";
+    location_manual, net_rx_bytes, net_tx_bytes, os_distro";
 
 fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
     Ok(Host {
@@ -401,6 +402,7 @@ fn host_from_row(r: &rusqlite::Row) -> rusqlite::Result<Host> {
         location_manual: r.get::<_, Option<i64>>(30)?.unwrap_or(0) != 0,
         net_rx_bytes: r.get(31)?,
         net_tx_bytes: r.get(32)?,
+        os_distro: r.get::<_, Option<String>>(33)?.unwrap_or_default(),
     })
 }
 
@@ -1003,6 +1005,24 @@ fn is_public_ip(ip: &str) -> bool {
     }
 }
 
+fn cn_province_zh(region: &str) -> &str {
+    match region {
+        "Beijing" => "北京", "Tianjin" => "天津", "Shanghai" => "上海",
+        "Chongqing" => "重庆", "Hebei" => "河北", "Shanxi" => "山西",
+        "Liaoning" => "辽宁", "Jilin" => "吉林", "Heilongjiang" => "黑龙江",
+        "Jiangsu" => "江苏", "Zhejiang" => "浙江", "Anhui" => "安徽",
+        "Fujian" => "福建", "Jiangxi" => "江西", "Shandong" => "山东",
+        "Henan" => "河南", "Hubei" => "湖北", "Hunan" => "湖南",
+        "Guangdong" => "广东", "Hainan" => "海南", "Sichuan" => "四川",
+        "Guizhou" => "贵州", "Yunnan" => "云南", "Shaanxi" => "陕西",
+        "Gansu" => "甘肃", "Qinghai" => "青海", "Taiwan" => "台湾",
+        "Inner Mongolia" => "内蒙古", "Guangxi" => "广西", "Tibet" => "西藏",
+        "Ningxia" => "宁夏", "Xinjiang" => "新疆",
+        "Hong Kong" => "香港", "Macau" | "Macao" => "澳门",
+        other => other,
+    }
+}
+
 fn spawn_geo_lookup(db_path: String, host_id: i64, ip: String) {
     std::thread::spawn(move || {
         let body = geo_fetch(&ip).unwrap_or_default();
@@ -1013,7 +1033,14 @@ fn spawn_geo_lookup(db_path: String, host_id: i64, ip: String) {
         if v.get("status").and_then(|s| s.as_str()) != Some("success") { return; }
         let city = v.get("city").and_then(|s| s.as_str()).unwrap_or("").trim();
         let country = v.get("country").and_then(|s| s.as_str()).unwrap_or("").trim();
-        let loc = if !city.is_empty() { city } else { country };
+        let cc = v.get("countryCode").and_then(|s| s.as_str()).unwrap_or("").trim();
+        let region = v.get("regionName").and_then(|s| s.as_str()).unwrap_or("").trim();
+        // Tristan 2026-12-24: domestic shows province, foreign city.
+        let loc_owned;
+        let loc = if cc == "CN" && !region.is_empty() {
+            loc_owned = cn_province_zh(region).to_string();
+            loc_owned.as_str()
+        } else if !city.is_empty() { city } else { country };
         if loc.is_empty() { return; }
         if let Ok(conn) = crate::db::open(&db_path) {
             let _ = conn.execute(
@@ -1026,7 +1053,7 @@ fn spawn_geo_lookup(db_path: String, host_id: i64, ip: String) {
 
 fn geo_fetch(ip: &str) -> Option<String> {
     use std::io::{Read, Write};
-    let url = format!("http://ip-api.com/json/{ip}?fields=status,city,country");
+    let url = format!("http://ip-api.com/json/{ip}?fields=status,city,country,countryCode,regionName");
     // Direct TCP first (no external process on a normal host).
     if let Ok(mut it) = std::net::ToSocketAddrs::to_socket_addrs(&("ip-api.com", 80)) {
         if let Some(addr) = it.next() {
@@ -1034,7 +1061,7 @@ fn geo_fetch(ip: &str) -> Option<String> {
                 &addr, std::time::Duration::from_secs(4)) {
                 let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(4)));
                 let req = format!(
-                    "GET /json/{ip}?fields=status,city,country HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n");
+                    "GET /json/{ip}?fields=status,city,country,countryCode,regionName HTTP/1.0\r\nHost: ip-api.com\r\nConnection: close\r\n\r\n");
                 if stream.write_all(req.as_bytes()).is_ok() {
                     let mut resp = String::new();
                     if stream.read_to_string(&mut resp).is_ok() {
@@ -1153,6 +1180,7 @@ pub async fn report(
             opt_float(o, "cpu_mhz", 0.0)?,
             opt_float(o, "mem_total_gb", 0.0)?,
             opt_float(o, "swap_total_gb", 0.0)?,
+            opt_str(o, "os_distro", "")?,
         )),
         Some(other) => return Err(ApiErr::validation("host_info", "Input should be a valid dictionary", other.clone())),
     };
@@ -1268,9 +1296,9 @@ pub async fn report(
         };
         let report_ip = if report_ip.is_empty() { host.last_report_ip.clone() } else { report_ip };
         *geo_ip.borrow_mut() = report_ip.clone();
-        let (hi_os, hostname, cpu_model, hi_cores, cpu_threads, cpu_mhz, hi_mem, swap_total) =
+        let (hi_os, hostname, cpu_model, hi_cores, cpu_threads, cpu_mhz, hi_mem, swap_total, hi_distro) =
             match &host_info {
-                Some((os, hn, cm, cc, ct, mhz, mem, swap)) => (
+                Some((os, hn, cm, cc, ct, mhz, mem, swap, distro)) => (
                     if os.is_empty() { host.os.clone() } else { os.clone() },
                     if hn.is_empty() { host.hostname.clone() } else { hn.clone() },
                     if cm.is_empty() { host.cpu_model.clone() } else { cm.clone() },
@@ -1279,11 +1307,13 @@ pub async fn report(
                     if *mhz == 0.0 { host.cpu_mhz } else { *mhz },
                     if *mem == 0.0 { host.mem_total_gb } else { *mem },
                     if *swap == 0.0 { host.swap_total_gb } else { *swap },
+                    if distro.is_empty() { host.os_distro.clone() } else { distro.clone() },
                 ),
                 None => (
                     host.os.clone(),
                     host.hostname.clone(), host.cpu_model.clone(), host.cpu_cores,
                     host.cpu_threads, host.cpu_mhz, host.mem_total_gb, host.swap_total_gb,
+                    host.os_distro.clone(),
                 ),
             };
         let new_agent_version = if agent_version.is_empty() {
@@ -1298,14 +1328,15 @@ pub async fn report(
                 report_interval_sec=?12, restart_count=?13,
                 spool_backlog=?14, os=?15,
                 net_rx_bytes=COALESCE(?17, net_rx_bytes),
-                net_tx_bytes=COALESCE(?18, net_tx_bytes)
+                net_tx_bytes=COALESCE(?18, net_tx_bytes),
+                os_distro=?19
              WHERE id=?16",
             params![
                 now_db, new_agent_version, report_ip, hostname, cpu_model, hi_cores,
                 cpu_threads, cpu_mhz, hi_mem, swap_total, sample_sec, report_sec,
                 restart_count, spool_backlog, hi_os, host.id,
                 points.last().and_then(|p| p.net_rx_bytes),
-                points.last().and_then(|p| p.net_tx_bytes)
+                points.last().and_then(|p| p.net_tx_bytes), hi_distro
             ],
         )
         .map_err(|e| err(500, &e.to_string()))?;
@@ -1508,7 +1539,7 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
             now,
         );
         rows.push(json!({
-            "agent_id": host.agent_id, "name": host.name, "os": host.os,
+            "agent_id": host.agent_id, "name": host.name, "os": host.os, "os_distro": host.os_distro,
             "arch": host.arch, "status": status,
             "metric_scope": host.metric_scope,
             "cpu_pct": latest.get("cpu_pct").cloned().unwrap_or(Value::Null),
@@ -1661,7 +1692,7 @@ pub async fn host_detail(
         timeutil::now_unix(),
     );
     json_ok(json!({
-        "agent_id": host.agent_id, "name": host.name, "os": host.os,
+        "agent_id": host.agent_id, "name": host.name, "os": host.os, "os_distro": host.os_distro,
         "arch": host.arch, "status": status,
         "metric_scope": host.metric_scope,
         "agent_version": host.agent_version,
@@ -1972,7 +2003,7 @@ fn public_host_rows(conn: &Connection, tenant: &str) -> Vec<Value> {
         );
         // Status + basic metrics only: no IP, version, processes, specs.
         rows.push(json!({
-            "agent_id": host.agent_id, "name": host.name, "os": host.os,
+            "agent_id": host.agent_id, "name": host.name, "os": host.os, "os_distro": host.os_distro,
             "metric_scope": host.metric_scope,
             "location": opt_nonempty(&host.location),
             "net_rx_bytes": host.net_rx_bytes,
