@@ -268,7 +268,7 @@
   window.addEventListener("hashchange", route);
 
   /* ---------- formatting ---------- */
-  function fmtPct(v) { return v == null ? "N/A" : (Math.round(v * 10) / 10) + "%"; }
+  function fmtPct(v) { return v == null ? "N/A" : v.toFixed(1) + "%"; }
   function fmtPctInt(v) { return v == null ? "N/A" : Math.round(v) + "%"; }
   function fmtNum(v, unit) {
     if (v == null) return "N/A";
@@ -531,7 +531,7 @@
   }
   function pctCell(field, value, status) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
-    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPctInt(value);
+    var label = value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value);
     return '<div class="pctbar ' + barClass(value, status) + '">' +
       '<i data-bar="' + field + '" style="width:' + pct + '%"></i>' +
       '<span data-field="' + field + '">' + label + "</span></div>";
@@ -994,8 +994,8 @@
   // gradually, bar gliding with .6s ease, no stripes -- but our
   // real points are 30 s apart, so the display clock lags one
   // segment behind and linearly interpolates between the two
-  // bracketing real points. Linear only: no OU jitter, no spline
-  // overshoot, never extrapolates past the latest point (a late
+  // bracketing real points. Catmull-Rom + light OU wobble (see
+  // below), never extrapolates past the latest point (a late
   // report just holds the latest value). Evaluated every second
   // by the display tick; the 2 s poll fetches new real points.
   var INTERP_FIELDS = ["cpu_pct", "mem_pct", "disk_pct", "net_rx_mbps",
@@ -1016,9 +1016,33 @@
     var span = ts[i + 1] - ts[i];
     var f = span > 0 ? Math.max(0, Math.min(1, (t - ts[i]) / span)) : 1;
     var out = Object.assign({}, h);
+    // Catmull-Rom through bracketing points (exact at real points)
+    // + light OU wobble: sigma from recent real points, restrained
+    // scale, faded to zero at segment ends, capped -- alive like
+    // real sampling, never dancing (Tristan 2026-12-24).
+    var pm1 = pts[i - 1] || pts[i], p2 = pts[i + 2] || pts[i + 1];
+    var sig = batchSigma(pts);
+    if (!h._ou) h._ou = {};
+    var dt = h._ouT ? Math.min(5, Math.max(0.1, (nowMs - h._ouT) / 1000)) : 1;
+    h._ouT = nowMs;
+    var fade = Math.sin(Math.PI * f);
     INTERP_FIELDS.forEach(function (k) {
       var a = pts[i][k], b = pts[i + 1][k];
-      out[k] = (a == null || b == null) ? (f < 1 ? a : b) : a + (b - a) * f;
+      if (a == null || b == null) { out[k] = f < 1 ? a : b; return; }
+      var v = catmullRom(pm1[k], a, b, p2[k], f);
+      var scale = (SPARSE_NOISE_SCALE[k] || 0.3) * 0.5;
+      var sigma = (sig[k] || 0) * scale;
+      if (sigma > 0 && fade > 0) {
+        var ou = h._ou[k] || 0;
+        ou += -OU_THETA * ou * dt + sigma * Math.sqrt(2 * OU_THETA * dt) * gauss();
+        var cap = 0.15 * Math.max(Math.abs(b - a), sig[k] || 0);
+        ou = Math.max(-cap, Math.min(cap, ou));
+        h._ou[k] = ou;
+        v += ou * fade;
+      }
+      if (/_pct$/.test(k)) v = Math.max(0, Math.min(100, v));
+      else v = Math.max(0, v);
+      out[k] = v;
     });
     return out;
   }
@@ -1596,7 +1620,7 @@
       // (ss-style: digits change on refresh, never per frame).
       {
         var txt = inTable
-          ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPctInt(value))
+          ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value))
           : fmtPct(value);
         if (v.textContent !== txt) v.textContent = txt;
       }
