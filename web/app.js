@@ -78,14 +78,11 @@
   // Fetch interval, in ms. Follows the centre's sample interval
   // (GET /api/hosts returns it); defaults to the 10 s sample interval.
   var pollMs = 2000; // ss mechanism: poll every 2 s
-  // Display frame, in ms (10 fps). Decoupled from the sample
-  // interval: interpolation is evaluated continuously at this rate
-  // so bars glide instead of stepping once a second (the reference
-  // table Tristan pointed at gets real 1 s data + a 0.6 s ease;
-  // our data is 30 s sparse, so the smoothness has to come from
-  // evaluating the spline at frame rate, not from a long CSS glide
-  // restarted every second).
-  var DISPLAY_MS = 100;
+  // Display tick, in ms: interpolation is evaluated once a second
+  // (Tristan 2026-12-24: digits move every second, integer labels,
+  // bar .6s ease; 10 fps flickered, 2 s-only felt static). The 2 s
+  // poll still fetches new real points.
+  var DISPLAY_MS = 1000;
   // Current sample interval in seconds (from the latest /api/hosts).
   var sampleSec = 10;
   var STATUS_ORDER = { Offline: 0, Critical: 1, Warning: 2, Normal: 3 };
@@ -229,7 +226,7 @@
     if (page) page.classList.toggle("overview-page", view === "overview");
     currentView = view;
     stopPoll(); stopDisplay();
-    if (view === "overview") { pollMs = 2000;
+    if (view === "overview") { pollMs = 2000; startDisplay();
       if (publicMode) { loadPublic(); restartPoll(loadPublic); }
       else { loadOverview(); restartPoll(loadOverview); }
     }
@@ -983,7 +980,15 @@
     // Overview only: the detail page is static history and never ticks.
     if (currentView === "overview") overviewTick();
   }
-  function overviewTick() { /* ss mechanism: no display tick */ }
+  var lastHosts = [];
+  function overviewTick() {
+    if (showDeleted) return;
+    var nowMs = Date.now();
+    lastHosts.forEach(function (h) {
+      var card = gridCard(h.agent_id);
+      if (card) paintValues(card, interpValues(h, nowMs), h);
+    });
+  }
   // Interpolated display values between two REAL points (Tristan,
   // 2026-12-24): ss-like effect -- integer labels that change
   // gradually, bar gliding with .6s ease, no stripes -- but our
@@ -991,9 +996,8 @@
   // segment behind and linearly interpolates between the two
   // bracketing real points. Linear only: no OU jitter, no spline
   // overshoot, never extrapolates past the latest point (a late
-  // report just holds the latest value). Evaluated on the 2 s
-  // poll, so digits step calmly like ss instead of jumping every
-  // 30 s or flickering per frame.
+  // report just holds the latest value). Evaluated every second
+  // by the display tick; the 2 s poll fetches new real points.
   var INTERP_FIELDS = ["cpu_pct", "mem_pct", "disk_pct", "net_rx_mbps",
     "net_tx_mbps", "load1", "load5", "load15", "swap_pct",
     "disk_read_mbps", "disk_write_mbps"];
@@ -1019,6 +1023,7 @@
     return out;
   }
   function syncPlayback(hosts) {
+    lastHosts = hosts;
     if (showDeleted) return;
     var nowMs = Date.now();
     hosts.forEach(function (h) {
