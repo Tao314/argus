@@ -326,13 +326,13 @@
       (STATUS_ICON[status] || "⊘") + "</i>" + esc(label) + "</span>";
   }
   // Per-bar color follows its own value against the ss.tao314.top
-  // thresholds (Tristan 2026-12-24): <80% green, 80-90% yellow,
+  // thresholds (Tristan 2026-12-25): <60% green, 60-90% yellow,
   // >=90% red. These are display colors, NOT alert rules.
   function barClass(v, status) {
     if (status === "Offline") return "off";
     if (v == null) return "";
     if (v >= 90) return "crit";
-    if (v >= 80) return "warn";
+    if (v >= 60) return "warn";
     return "";
   }
   // Card color is the worst of its three metrics (red outranks
@@ -340,7 +340,7 @@
   function metricLevel(v) {
     if (v == null) return 0;
     if (v >= 90) return 2;
-    if (v >= 80) return 1;
+    if (v >= 60) return 1;
     return 0;
   }
   function liveStatus(vals, hostStatus) {
