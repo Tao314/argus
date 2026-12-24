@@ -78,9 +78,14 @@
   // Fetch interval, in ms. Follows the centre's sample interval
   // (GET /api/hosts returns it); defaults to the 10 s sample interval.
   var pollMs = 10000;
-  // Display step, in ms. Fixed at 1 s and decoupled from the sample
-  // interval: between two real points we interpolate DISPLAY_MS steps.
-  var DISPLAY_MS = 1000;
+  // Display frame, in ms (10 fps). Decoupled from the sample
+  // interval: interpolation is evaluated continuously at this rate
+  // so bars glide instead of stepping once a second (the reference
+  // table Tristan pointed at gets real 1 s data + a 0.6 s ease;
+  // our data is 30 s sparse, so the smoothness has to come from
+  // evaluating the spline at frame rate, not from a long CSS glide
+  // restarted every second).
+  var DISPLAY_MS = 100;
   // Current sample interval in seconds (from the latest /api/hosts).
   var sampleSec = 10;
   var STATUS_ORDER = { Offline: 0, Critical: 1, Warning: 2, Normal: 3 };
@@ -571,7 +576,7 @@
   // below. The three columns share the row equally (flex:1, min-width:0
   // in CSS), so a label or a value can never paint over its neighbours
   // — the old mobile table's 56px fixed columns did exactly that.
-  // The <i> keeps the 1 s linear width transition from style.css
+  // The <i> keeps the 100 ms linear width transition from style.css
   // (.bar > i); the offline bar (.bar.off) has transition:none.
   function metricBlock(field, value, status, label, tail) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
@@ -765,12 +770,12 @@
     if (xb) xb.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
-  /* ---------- 1 s interpolated playback (overview + public) ----------
+  /* ---------- interpolated playback (overview + public) ----------
    * The Agent samples every sample interval (default 10 s) but reports
    * one batch per report interval (default 120 s), so without playback
    * the numbers would only move once per batch. The backend returns the
-   * latest batch's real points; the frontend plays them back at 1 s
-   * steps so the numbers move every second like a live feed.
+   * latest batch's real points; the frontend plays them back at
+   * display-frame rate (DISPLAY_MS) so bars glide like a live feed.
    * Playback is Catmull-Rom spline + Ornstein-Uhlenbeck noise, NOT
    * linear: a straight line between two real points moves at a dead
    * constant speed and looks fake. The spline (4 points, endpoints
@@ -853,9 +858,10 @@
     pt.uptime_sec = catmullRom(pm1.uptime_sec, p0.uptime_sec, p1.uptime_sec, p2.uptime_sec, frac);
     return pt;
   }
-  // OU wobble, one 1 s step per call. ou[k] mean-reverts to 0 with
-  // rate OU_THETA; diffusion is sized so its stationary std is σ.
-  // Clamped to 20% of max(|segment diff|, σ): never a fake spike.
+  // OU wobble, stepped by dt seconds per call (one display frame).
+  // ou[k] mean-reverts to 0 with rate OU_THETA; diffusion is sized
+  // so its stationary std is σ at any frame rate. Clamped to 20% of
+  // max(|segment diff|, σ): never a fake spike.
   var OU_THETA = 0.3;
   // Sparse-mode wobble scale per metric: CPU/network visibly alive,
   // memory/disk/load only a smooth small drift. Sigma itself comes
@@ -871,8 +877,9 @@
       var sig = (st.sigma[m.k] || 0) *
         (st.sparse ? (SPARSE_NOISE_SCALE[m.k] != null ? SPARSE_NOISE_SCALE[m.k] : 0.5) : 1);
       if (!sig) return;
+      var dt = DISPLAY_MS / 1000;
       var ou = st.ou[m.k] || 0;
-      ou += -OU_THETA * ou + sig * Math.sqrt(2 * OU_THETA) * randn();
+      ou += -OU_THETA * dt * ou + sig * Math.sqrt(2 * OU_THETA * dt) * randn();
       var diff = (p1[m.k] == null || p0[m.k] == null) ? 0 : Math.abs(p1[m.k] - p0[m.k]);
       var cap = 0.2 * Math.max(diff, sig);
       if (ou > cap) ou = cap;
@@ -950,13 +957,17 @@
     });
     return pt;
   }
-  // Advance one 1 s step, then return the point to display.
+  // Advance one display frame (step is fractional seconds into the
+  // current segment), then return the point to display.
   function advanceState(st) {
     if (st.sparse) return sparsePoint(st);
     var n = st.points.length;
     if (st.idx < n - 1) {
-      st.step += 1;
-      if (st.step >= st.sampleSec) { st.idx += 1; st.step = 0; }
+      st.step += DISPLAY_MS / 1000;
+      while (st.step >= st.sampleSec && st.idx < n - 1) {
+        st.idx += 1; st.step -= st.sampleSec;
+      }
+      if (st.idx >= n - 1) st.step = 0;
     }
     return currentPoint(st);
   }
@@ -1573,17 +1584,22 @@
     var v = card.querySelector('[data-field="' + field + '"]');
     if (v) {
       var inTable = v.closest && v.closest(".pctbar");
-      v.textContent = inTable
+      var txt = inTable
         ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value))
         : fmtPct(value);
+      if (v.textContent !== txt) v.textContent = txt;
     }
     var bar = card.querySelector('[data-bar="' + field + '"]');
     if (bar) {
-      bar.style.width = (value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
-      var pc = bar.parentElement;
-      pc.classList.remove("warn", "crit", "off");
+      var w = (value == null ? 0 : Math.max(0, Math.min(100, value))).toFixed(2) + "%";
+      if (bar.style.width !== w) bar.style.width = w;
       var bc = barClass(value, status);
-      if (bc) pc.classList.add(bc);
+      if (bar._bc !== bc) {
+        bar._bc = bc;
+        var pc = bar.parentElement;
+        pc.classList.remove("warn", "crit", "off");
+        if (bc) pc.classList.add(bc);
+      }
     }
   }
   // A host card holds all of its fields in one <article>, so the 1 s
@@ -1593,7 +1609,9 @@
   }
   function setFieldAll(rows, field, text) {
     rows.forEach(function (r) {
-      $all('[data-field="' + field + '"]', r).forEach(function (el) { el.textContent = text; });
+      $all('[data-field="' + field + '"]', r).forEach(function (el) {
+        if (el.textContent !== text) el.textContent = text;
+      });
     });
   }
   function paintValues(card, vals, h) {
@@ -1612,6 +1630,12 @@
       var b = card.querySelector(".hc-head .badge");
       if (b) b.outerHTML = statusBadge(ls);
     }
+    // Bars + pct labels paint every display frame (10 fps); the
+    // text fields below only change once a second -- at frame rate
+    // the digits would flicker unreadably.
+    var nowSec = Math.floor(Date.now() / 1000);
+    if (card._textSec === nowSec) return;
+    card._textSec = nowSec;
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tnet", h.status === "Offline" ? "—" : netRateText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tload", h.status === "Offline" || vals.load1 == null ? "—" : fmtNum(vals.load1));
