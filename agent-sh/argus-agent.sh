@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.7"
+ARGUS_AGENT_SH_VERSION="0.2.8"
 
 VERBOSE=0
 case "${1:-}" in
@@ -774,13 +774,21 @@ json_escape() {
 # --- cgroup quota overlay (Linux containers) ---------------------------
 # In a container /proc shows the host. When a cgroup memory/CPU limit
 # is set, report against the quota instead: memory total/used from
-# memory.max/current, core count from cpu.max, CPU% normalised to
-# the quota. No limit -> host numbers unchanged. One generic rule.
-if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
-    CG_MEM_MAX=""; CG_MEM_CUR=""; CG_CPU_CORES=""
-    cg_v2=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null)
+# memory.max/current, core count from cpu.max/cpuset, CPU% from the
+# cpu.stat usage counter of the cgroup carrying the binding limit
+# (delta / elapsed / quota cores) — never host /proc/stat rescaled,
+# that pins at 100% whenever the host is busy. Load is host-wide and
+# has no per-container source, so under a CPU quota it reports null
+# rather than a fabricated share. No limit -> host numbers unchanged.
+# One generic rule. ARGUS_CGROUP_ROOT/ARGUS_PROC_CGROUP exist so the
+# local rig can point at a fake tree; production uses the defaults.
+CG_ROOT="${ARGUS_CGROUP_ROOT:-/sys/fs/cgroup}"
+CG_PROC="${ARGUS_PROC_CGROUP:-/proc/self/cgroup}"
+if [ "$OS_NAME" = "Linux" ] && [ -r "$CG_PROC" ]; then
+    CG_MEM_MAX=""; CG_MEM_CUR=""; CG_CPU_CORES=""; CG_CPU_DIR=""
+    cg_v2=$(awk -F: '$1 == "0" { print $3; exit }' "$CG_PROC" 2>/dev/null)
     if [ -n "$cg_v2" ]; then
-        cg_dir="/sys/fs/cgroup${cg_v2%/}"
+        cg_dir="$CG_ROOT${cg_v2%/}"
         while :; do
             if [ -z "$CG_MEM_MAX" ] && [ -r "$cg_dir/memory.max" ]; then
                 v=$(cat "$cg_dir/memory.max" 2>/dev/null)
@@ -794,7 +802,7 @@ if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
                     q=$(awk -v a="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%.4f", a / b }')
                     if [ -n "$q" ]; then
                         if [ -z "$CG_CPU_CORES" ] || awk -v a="$q" -v b="$CG_CPU_CORES" 'BEGIN { exit !(a < b) }'; then
-                            CG_CPU_CORES="$q"
+                            CG_CPU_CORES="$q"; CG_CPU_DIR="$cg_dir"
                         fi
                     fi
                 fi
@@ -803,34 +811,36 @@ if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
                 q=$(awk -F, '{ n=0; for (i=1;i<=NF;i++) { if ($i ~ /-/) { split($i,a,"-"); n+=a[2]-a[1]+1 } else if ($i != "") n++ } print n }' "$cg_dir/cpuset.cpus.effective" 2>/dev/null)
                 case "$q" in ''|*[!0-9]*) ;; *)
                     if [ "$q" -gt 0 ] && { [ -z "$CG_CPU_CORES" ] || awk -v a="$q" -v b="$CG_CPU_CORES" 'BEGIN { exit !(a < b) }'; }; then
-                        CG_CPU_CORES="$q"
+                        CG_CPU_CORES="$q"; CG_CPU_DIR="$cg_dir"
                     fi ;;
                 esac
             fi
-            [ "$cg_dir" = "/sys/fs/cgroup" ] && break
+            [ "$cg_dir" = "$CG_ROOT" ] && break
             cg_parent=$(dirname "$cg_dir")
             [ "$cg_parent" = "$cg_dir" ] && break
             cg_dir="$cg_parent"
         done
     else
-        cg_mem=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' /proc/self/cgroup 2>/dev/null)
-        cg_cpu=$(awk -F: '$2 ~ /(^|,)cpu(,|$)/ { print $3; exit }' /proc/self/cgroup 2>/dev/null)
-        if [ -n "$cg_mem" ] && [ -r "/sys/fs/cgroup/memory$cg_mem/memory.limit_in_bytes" ]; then
-            v=$(cat "/sys/fs/cgroup/memory$cg_mem/memory.limit_in_bytes" 2>/dev/null)
+        cg_mem=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' "$CG_PROC" 2>/dev/null)
+        cg_cpu=$(awk -F: '$2 ~ /(^|,)cpu(,|$)/ { print $3; exit }' "$CG_PROC" 2>/dev/null)
+        cg_acct=$(awk -F: '$2 ~ /(^|,)cpuacct(,|$)/ { print $3; exit }' "$CG_PROC" 2>/dev/null)
+        if [ -n "$cg_mem" ] && [ -r "$CG_ROOT/memory$cg_mem/memory.limit_in_bytes" ]; then
+            v=$(cat "$CG_ROOT/memory$cg_mem/memory.limit_in_bytes" 2>/dev/null)
             case "$v" in ''|*[!0-9]*) ;; *)
                 if [ "$v" -lt 4611686018427387904 ] 2>/dev/null; then
                     CG_MEM_MAX="$v"
-                    CG_MEM_CUR=$(cat "/sys/fs/cgroup/memory$cg_mem/memory.usage_in_bytes" 2>/dev/null)
+                    CG_MEM_CUR=$(cat "$CG_ROOT/memory$cg_mem/memory.usage_in_bytes" 2>/dev/null)
                 fi ;;
             esac
         fi
-        if [ -n "$cg_cpu" ] && [ -r "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_quota_us" ]; then
-            quota=$(cat "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_quota_us" 2>/dev/null)
-            period=$(cat "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_period_us" 2>/dev/null)
+        if [ -n "$cg_cpu" ] && [ -r "$CG_ROOT/cpu$cg_cpu/cpu.cfs_quota_us" ]; then
+            quota=$(cat "$CG_ROOT/cpu$cg_cpu/cpu.cfs_quota_us" 2>/dev/null)
+            period=$(cat "$CG_ROOT/cpu$cg_cpu/cpu.cfs_period_us" 2>/dev/null)
             case "$quota" in ''|*[!0-9-]*) quota=-1 ;; esac
             case "$period" in ''|*[!0-9]*) period=0 ;; esac
             if [ "$quota" -gt 0 ] 2>/dev/null && [ "$period" -gt 0 ] 2>/dev/null; then
                 CG_CPU_CORES=$(awk -v a="$quota" -v b="$period" 'BEGIN { printf "%.4f", a / b }')
+                CG_CPU_DIR="$CG_ROOT/cpuacct${cg_acct:-$cg_cpu}"
             fi
         fi
     fi
@@ -846,16 +856,65 @@ if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
             set -- $cg_out; mem_pct="$1"; mem_used_gb="$2"; mem_total_gb="$3"
         fi
     fi
-    # CPU: quota below visible cores -> cores = quota, CPU% rescaled
-    if [ -n "$CG_CPU_CORES" ]; then
+    # CPU: quota below visible cores -> cores = quota, CPU% from the
+    # binding cgroup's own usage counter delta (container itself),
+    # not host busy% rescaled. First run / counter reset -> null for
+    # one point, baseline stored, next point recovers.
+    if [ -n "$CG_CPU_CORES" ] && [ -n "$CG_CPU_DIR" ]; then
+        cg_usage=""; cg_user=""; cg_system=""
+        if [ -r "$CG_CPU_DIR/cpu.stat" ]; then
+            cg_usage=$(awk '$1 == "usage_usec" { print $2; exit }' "$CG_CPU_DIR/cpu.stat" 2>/dev/null)
+            cg_user=$(awk '$1 == "user_usec" { print $2; exit }' "$CG_CPU_DIR/cpu.stat" 2>/dev/null)
+            cg_system=$(awk '$1 == "system_usec" { print $2; exit }' "$CG_CPU_DIR/cpu.stat" 2>/dev/null)
+        elif [ -r "$CG_CPU_DIR/cpuacct.usage" ]; then
+            # v1: usage in ns; cpuacct.stat user/system in USER_HZ
+            # ticks (100 on Linux) -> both to usec.
+            cg_ns=$(cat "$CG_CPU_DIR/cpuacct.usage" 2>/dev/null)
+            case "$cg_ns" in ''|*[!0-9]*) ;; *) cg_usage=$((cg_ns / 1000)) ;; esac
+            cg_user=$(awk '$1 == "user" { print $2 * 10000; exit }' "$CG_CPU_DIR/cpuacct.stat" 2>/dev/null)
+            cg_system=$(awk '$1 == "system" { print $2 * 10000; exit }' "$CG_CPU_DIR/cpuacct.stat" 2>/dev/null)
+        fi
+        cg_prev_epoch=""; cg_prev_usage=""; cg_prev_user=""; cg_prev_system=""
+        if [ -f "$STATE_DIR/counters.cg" ]; then
+            while IFS='=' read -r _k _v; do
+                case "$_k" in
+                    epoch) cg_prev_epoch="$_v" ;;
+                    usage_usec) cg_prev_usage="$_v" ;;
+                    user_usec) cg_prev_user="$_v" ;;
+                    system_usec) cg_prev_system="$_v" ;;
+                esac
+            done < "$STATE_DIR/counters.cg"
+        fi
+        case "$cg_usage" in ''|*[!0-9]*) cg_usage="" ;; esac
+        if [ -n "$cg_usage" ]; then
+            printf 'epoch=%s\nusage_usec=%s\nuser_usec=%s\nsystem_usec=%s\n' \
+                "$NOW" "$cg_usage" "${cg_user:-}" "${cg_system:-}" \
+                > "$STATE_DIR/counters.cg" 2>/dev/null
+        fi
         cg_out=$(awk -v q="$CG_CPU_CORES" -v host="$CPU_CORES" \
-            -v pct="$cpu_pct" -v up="$cpu_user_pct" -v sp="$cpu_system_pct" 'BEGIN {
+            -v now="$NOW" -v pe="$cg_prev_epoch" \
+            -v usage="$cg_usage" -v pu="$cg_prev_usage" \
+            -v user="$cg_user" -v puser="$cg_prev_user" \
+            -v sys="$cg_system" -v psys="$cg_prev_system" 'BEGIN {
             if (q > 0 && host > 0 && q < host) {
-                f = host / q;
-                printf "%s %s %s %s", q, \
-                    (pct == "null" ? "null" : sprintf("%.2f", (pct * f > 100 ? 100 : pct * f))), \
-                    (up == "null" ? "null" : sprintf("%.2f", (up * f > 100 ? 100 : up * f))), \
-                    (sp == "null" ? "null" : sprintf("%.2f", (sp * f > 100 ? 100 : sp * f)));
+                dt = (pe == "" ? 0 : now - pe);
+                pct = "null"; up = "null"; sp = "null";
+                if (usage != "" && pu != "" && dt > 0 && dt <= 3600 && usage >= pu) {
+                    pct = 100 * (usage - pu) / 1e6 / dt / q;
+                    if (pct > 100) pct = 100;
+                    pct = sprintf("%.2f", pct);
+                    if (user != "" && puser != "" && user >= puser) {
+                        up = 100 * (user - puser) / 1e6 / dt / q;
+                        if (up > 100) up = 100;
+                        up = sprintf("%.2f", up);
+                    }
+                    if (sys != "" && psys != "" && sys >= psys) {
+                        sp = 100 * (sys - psys) / 1e6 / dt / q;
+                        if (sp > 100) sp = 100;
+                        sp = sprintf("%.2f", sp);
+                    }
+                }
+                printf "%s %s %s %s", q, pct, up, sp;
             }
         }')
         if [ -n "$cg_out" ]; then
@@ -863,6 +922,9 @@ if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
             CPU_CORES=$(printf '%s' "$1" | sed 's/\.\{0,1\}0*$//')
             CPU_THREADS="$CPU_CORES"
             cpu_pct="$2"; cpu_user_pct="$3"; cpu_system_pct="$4"
+            # Host-wide under a quota: not this container's numbers.
+            steal_pct=null; iowait_pct=null
+            load1=null; load5=null; load15=null
         fi
     fi
 fi
