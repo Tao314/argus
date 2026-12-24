@@ -768,9 +768,19 @@
   // rate OU_THETA; diffusion is sized so its stationary std is σ.
   // Clamped to 20% of max(|segment diff|, σ): never a fake spike.
   var OU_THETA = 0.3;
+  // Sparse-mode wobble scale per metric: CPU/network visibly alive,
+  // memory/disk/load only a smooth small drift. Sigma itself comes
+  // from the metric's recent real points and the cap below bounds it.
+  var SPARSE_NOISE_SCALE = {
+    cpu_pct: 1, net_rx_mbps: 1, net_tx_mbps: 1,
+    disk_read_mbps: 0.8, disk_write_mbps: 0.8,
+    mem_pct: 0.3, disk_pct: 0.2, swap_pct: 0.3,
+    load1: 0.35, load5: 0.25, load15: 0.2
+  };
   function applyNoise(st, pt, p0, p1) {
     PLAY_METRICS.forEach(function (m) {
-      var sig = st.sigma[m.k] || 0;
+      var sig = (st.sigma[m.k] || 0) *
+        (st.sparse ? (SPARSE_NOISE_SCALE[m.k] != null ? SPARSE_NOISE_SCALE[m.k] : 0.5) : 1);
       if (!sig) return;
       var ou = st.ou[m.k] || 0;
       ou += -OU_THETA * ou + sig * Math.sqrt(2 * OU_THETA) * randn();
