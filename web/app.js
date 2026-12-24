@@ -617,11 +617,13 @@
         '<span data-field="load15">' + fmtNum(h.load15) + "</span></span>" +
         // Uptime starts a new footer line on mobile: the first line
         // (network + Load) was crowded while the second line held only
-        // the Agent item. Desktop keeps the single-line footer.
+        // uptime. Desktop keeps the single-line footer.
         '<span class="hf-break"></span>' +
         '<span class="hf-item">' + esc(t("uptime")) + ' <span data-field="uptime">' + fmtUptimeShort(h.uptime_sec) + "</span></span>" +
-        '<span class="hf-item">Agent <span data-field="lastseen" title="' + esc(fmtTime(h.last_report_at)) + '">' +
-        esc(fmtRel(h.last_report_at)) + "</span></span>" +
+        // Online cards show no last-report age (offline badge covers
+        // it); offline cards keep Last Seen as an absolute time.
+        (off ? '<span class="hf-item">' + esc(t("last_seen")) + ' <span data-field="lastseen">' +
+          esc(fmtTime(h.last_report_at)) + "</span></span>" : "") +
         "</div>" +
         // Public mode: no expand layer (it holds reissue / delete),
         // so there is nothing to expand into.
@@ -951,16 +953,6 @@
     ping: "#738B58"
   };
   var CHART_W = 600, CHART_H = 200, CHART_PL = 46, CHART_PR = 10, CHART_PT = 10, CHART_PB = 22;
-  function fmtRel(iso) {
-    if (!iso) return "N/A";
-    var d = new Date(iso).getTime();
-    if (isNaN(d)) return "N/A";
-    var s = Math.max(0, Math.floor((Date.now() - d) / 1000));
-    if (s < 60) return t("rel_now");
-    if (s < 3600) return t("rel_min").replace("{n}", Math.floor(s / 60));
-    if (s < 86400) return t("rel_hour").replace("{n}", Math.floor(s / 3600));
-    return t("rel_day").replace("{n}", Math.floor(s / 86400));
-  }
   // X-axis labels adapt to the range (§7): short ranges HH:MM, 12h/24h
   // hours, 72h/7d date + hour, 15d–6m date, 1y–6y month.
   function fmtAxisTime(range, ts) {
@@ -1531,13 +1523,10 @@
       setFieldAll(rows, k, fmtNum(vals[k]));
     });
     setFieldAll(rows, "uptime", fmtUptimeShort(vals.uptime_sec != null ? vals.uptime_sec : h.uptime_sec));
-    // Last Seen (card footer): relative time, full time in the
-    // tooltip. Offline cards keep last-known values (their playback
-    // state was deleted in syncPlayback).
+    // Last Seen (offline card footer only): absolute time.
     rows.forEach(function (r) {
       $all('[data-field="lastseen"]', r).forEach(function (ls) {
-        ls.textContent = fmtRel(h.last_report_at);
-        if (ls.setAttribute) ls.setAttribute("title", fmtTime(h.last_report_at));
+        ls.textContent = fmtTime(h.last_report_at);
       });
     });
     // Extra layer: Swap (with used/total when the total is known) and
@@ -1633,7 +1622,7 @@
     }
     var groups =
       '<div class="si-group"><h3>' + esc(t("si_status")) + "</h3><div class='kv'>" +
-      field(t("last_update"), fmtTime(d.last_report_at) + (d.last_report_at ? " · " + fmtRel(d.last_report_at) : "")) +
+      field(t("last_update"), fmtTime(d.last_report_at)) +
       field(t("system_time"), fmtTime(sysTime)) +
       field(t("hostname"), hi.hostname || null) +
       field(t("agent_version"), d.agent_version || null) +
