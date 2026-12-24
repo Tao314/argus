@@ -318,9 +318,23 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ---------- 总览表格（电脑全列 / 手机精简列） ---------- */
 .overview-table-wrap { grid-column: 1 / -1; padding: 4px 8px; overflow-x: auto; }
-.overview-table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.overview-table th { color: var(--muted); font-size: 12px; font-weight: 600; text-align: center; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-.overview-table td { padding: 7px 6px; border-bottom: 1px solid var(--border); text-align: center; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Fixed layout + tabular numbers: column widths never follow the
+   digits, so per-second value changes cannot make columns jitter
+   (Tristan, 2026-12-24). */
+.overview-table { width: 100%; border-collapse: collapse; font-size: 13px; table-layout: fixed; font-variant-numeric: tabular-nums; }
+.overview-table th:nth-child(1) { width: 7%; }
+.overview-table th:nth-child(2) { width: 13%; }
+.overview-table th:nth-child(3) { width: 11%; }
+.overview-table th:nth-child(4) { width: 9%; }
+.overview-table th:nth-child(5) { width: 9%; }
+.overview-table th:nth-child(6) { width: 6%; }
+.overview-table th:nth-child(7) { width: 12%; }
+.overview-table th:nth-child(8) { width: 11%; }
+.overview-table th:nth-child(9) { width: 8%; }
+.overview-table th:nth-child(10) { width: 7%; }
+.overview-table th:nth-child(11) { width: 7%; }
+.overview-table th { color: var(--muted); font-size: 12px; font-weight: 600; text-align: center; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.overview-table td { padding: 7px 6px; border-bottom: 1px solid var(--border); text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
 .overview-table tbody tr:last-child td { border-bottom: 0; }
 .host-row-el { cursor: pointer; }
 .host-row-el:hover td { background: var(--sub-bg); }
@@ -330,7 +344,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .pill { display: inline-block; min-width: 44px; padding: 2px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; border: 1px solid; }
 .pill-on { color: #fff; background: var(--bar-ok); border-color: #449d44; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
 .pill-off { color: #fff; background: var(--bar-crit); border-color: #c9302c; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
-.pctbar { position: relative; height: 18px; min-width: 76px; background: var(--border); border-radius: 4px; overflow: hidden; }
+.pctbar { position: relative; height: 18px; background: var(--border); border-radius: 4px; overflow: hidden; font-variant-numeric: tabular-nums; }
 /* The display tick evaluates the interpolation at 10 fps; this
    100 ms linear transition just bridges consecutive frames. A long
    glide restarted every second (the old 1000 ms) made velocity
@@ -346,8 +360,12 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }
   .overview-table { font-size: 12px; }
+  .overview-table th:nth-child(1) { width: 18%; }
+  .overview-table th:nth-child(2) { width: 24%; }
+  .overview-table th:nth-child(4) { width: 16%; }
+  .overview-table th:nth-child(7) { width: 24%; }
+  .overview-table th:nth-child(9) { width: 18%; }
   .overview-table th, .overview-table td { padding: 6px 4px; }
-  .pctbar { min-width: 54px; }
   .td-name { max-width: 96px; }
   .pill { min-width: 38px; padding: 2px 6px; }
 }
