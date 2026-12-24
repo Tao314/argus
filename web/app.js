@@ -984,16 +984,46 @@
     if (currentView === "overview") overviewTick();
   }
   function overviewTick() { /* ss mechanism: no display tick */ }
+  // Interpolated display values between two REAL points (Tristan,
+  // 2026-12-24): ss-like effect -- integer labels that change
+  // gradually, bar gliding with .6s ease, no stripes -- but our
+  // real points are 30 s apart, so the display clock lags one
+  // segment behind and linearly interpolates between the two
+  // bracketing real points. Linear only: no OU jitter, no spline
+  // overshoot, never extrapolates past the latest point (a late
+  // report just holds the latest value). Evaluated on the 2 s
+  // poll, so digits step calmly like ss instead of jumping every
+  // 30 s or flickering per frame.
+  var INTERP_FIELDS = ["cpu_pct", "mem_pct", "disk_pct", "net_rx_mbps",
+    "net_tx_mbps", "load1", "load5", "load15", "swap_pct",
+    "disk_read_mbps", "disk_write_mbps"];
+  function interpValues(h, nowMs) {
+    var pts = (h.points || []).filter(function (p) { return p && p.ts; });
+    if (pts.length < 2 || h.status === "Offline") return h;
+    var ts = pts.map(function (p) { return Date.parse(p.ts); });
+    if (ts.some(isNaN)) return h;
+    var seg = (ts[ts.length - 1] - ts[ts.length - 2]) / 1000;
+    if (!(seg >= 5 && seg <= 300)) seg = 30;
+    var t = nowMs - seg * 1000;
+    if (t >= ts[ts.length - 1]) return h;
+    var i = 0;
+    while (i < ts.length - 2 && t > ts[i + 1]) i += 1;
+    if (t <= ts[0]) i = 0;
+    var span = ts[i + 1] - ts[i];
+    var f = span > 0 ? Math.max(0, Math.min(1, (t - ts[i]) / span)) : 1;
+    var out = Object.assign({}, h);
+    INTERP_FIELDS.forEach(function (k) {
+      var a = pts[i][k], b = pts[i + 1][k];
+      out[k] = (a == null || b == null) ? (f < 1 ? a : b) : a + (b - a) * f;
+    });
+    return out;
+  }
   function syncPlayback(hosts) {
-    // ss mechanism, replicated exactly: every 2 s poll paints the
-    // latest REAL values; the bar's CSS transition (width .6s ease)
-    // plus animated stripes are the whole animation. No frontend
-    // interpolation, no synthetic wobble, digits are integers and
-    // change only when new data arrives.
     if (showDeleted) return;
+    var nowMs = Date.now();
     hosts.forEach(function (h) {
       var card = gridCard(h.agent_id);
-      if (card) paintValues(card, h, h);
+      if (card) paintValues(card, interpValues(h, nowMs), h);
     });
   }
 

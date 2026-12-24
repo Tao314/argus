@@ -331,17 +331,13 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
    100 ms linear transition just bridges consecutive frames. A long
    glide restarted every second (the old 1000 ms) made velocity
    jump at each restart and read as not smooth. */
-/* ss-style bar: animated stripes + ease glide. Width targets update
-   at display rate; the .6s ease (Bootstrap progress-bar timing)
-   smooths them into a calm slide. */
+/* ss-style bar: plain fill, ease glide (Bootstrap progress-bar
+   timing). No stripes (Tristan, 2026-12-24). */
 .pctbar > i { display: block; height: 100%; background-color: var(--ok-bar);
-  background-image: linear-gradient(45deg, rgba(255,255,255,.18) 25%, transparent 25%, transparent 50%, rgba(255,255,255,.18) 50%, rgba(255,255,255,.18) 75%, transparent 75%, transparent);
-  background-size: 40px 40px; animation: pctstripes 2s linear infinite;
   transition: width .6s ease; }
-@keyframes pctstripes { from { background-position: 40px 0; } to { background-position: 0 0; } }
 .pctbar.warn > i { background-color: var(--warn-bar); }
 .pctbar.crit > i { background-color: var(--crit-bar); }
-.pctbar.off > i { background-color: var(--off-bar); background-image: none; animation: none; transition: none; }
+.pctbar.off > i { background-color: var(--off-bar); transition: none; }
 .pctbar > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 600; color: var(--text); }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }
