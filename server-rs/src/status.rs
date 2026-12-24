@@ -59,9 +59,12 @@ pub fn compute_status(
     "Normal"
 }
 
-/// Snap / squashfs read-only mounts are not real disks.
+/// Snap / squashfs read-only image mounts are not real disks:
+/// /snap (Ubuntu) and /rom (OpenWrt squashfs root) sit at 100%
+/// forever. Path-based so old agents are filtered server-side too;
+/// the sh client additionally drops any ro/squashfs mount it sees.
 pub fn is_excluded_disk_mount(mount: &str) -> bool {
-    mount == "/snap" || mount.starts_with("/snap/")
+    mount == "/snap" || mount.starts_with("/snap/") || mount == "/rom"
 }
 
 /// Mounts below this capacity (GB) are noise for the card figure:
@@ -290,6 +293,8 @@ mod tests {
     fn snap_and_p95() {
         assert!(is_excluded_disk_mount("/snap"));
         assert!(is_excluded_disk_mount("/snap/core/1"));
+        assert!(is_excluded_disk_mount("/rom"));
+        assert!(!is_excluded_disk_mount("/roms"));
         assert!(!is_excluded_disk_mount("/snapshots"));
         assert!(!is_excluded_disk_mount("/"));
         let vals: Vec<Option<f64>> = (1..=100).map(|i| Some(i as f64)).collect();

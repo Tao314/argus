@@ -72,10 +72,11 @@ def compute_status(last_report_at, report_interval_sec, cpu, mem, disk,
 
 
 def is_excluded_disk_mount(mount) -> bool:
-    """Snap / squashfs 只读镜像挂载不算真实磁盘：Ubuntu 的 /snap
-    挂载常年 100%，参与磁盘总口径会污染。中心端按挂载路径排除；
-    Agent 端同时按 fstype 排除 squashfs（老 Agent 照常上报也能滤掉）。"""
-    return mount == "/snap" or (mount or "").startswith("/snap/")
+    """Snap / squashfs 只读镜像挂载不算真实磁盘：Ubuntu 的 /snap 与
+    OpenWrt 的 /rom 常年 100%，参与磁盘总口径会污染。中心端按挂载
+    路径排除；sh 客户端同时按 ro/squashfs 排除（老 Agent 也能滤掉）。"""
+    return mount == "/snap" or (mount or "").startswith("/snap/") \
+        or mount == "/rom"
 
 
 # 小于此容量（GB）的挂载是噪声（loop 镜像、overlay 残留、小 tmp），

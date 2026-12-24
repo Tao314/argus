@@ -27,7 +27,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.2"
+ARGUS_AGENT_SH_VERSION="0.2.3"
 
 case "${1:-}" in
     --version) echo "argus-agent-sh $ARGUS_AGENT_SH_VERSION"; exit 0 ;;
@@ -428,9 +428,10 @@ eval "$(printf '%s\n' "$COLLECTED" | grep -E '^(cpu_pct|cpu_user_pct|cpu_system_
 
 # --- disks (usage per mount) ------------------------------------------
 # df -P -k: filesystem 1024-blocks used available capacity mount.
-# Exclude pseudo filesystems, snap mounts and small mounts
-# (<2GiB, root exempt); dedupe by device (bind mounts), keep the
-# shortest mount path per device. One generic rule, every Linux.
+# Exclude pseudo filesystems, snap mounts, read-only/squashfs mounts
+# and small mounts (<2GiB, root exempt); dedupe by device (bind
+# mounts), keep the shortest mount path per device. One generic
+# rule, every Linux.
 # df result is cached disk_interval_sec (default 600) in state_dir:
 # usage changes slowly and df can wake spun-down disks, so it is
 # refreshed at most once per interval and reused between runs.
@@ -446,11 +447,22 @@ if [ -z "$DISKS_JSON" ]; then
 DISKS_JSON=$(df -P -k 2>/dev/null | tail -n +2 | while read -r dev total used avail cap mount; do
     [ -d "$mount" ] && printf '%s %s %s %s %s %s\n' "$dev" "$total" "$used" "$avail" "$cap" "$mount"
 done | awk '
+    BEGIN {
+        # Read-only / squashfs mounts (e.g. OpenWrt /rom) are not
+        # writable disks; root is exempt so a ro-root system still
+        # reports its only disk.
+        while ((getline line < "/proc/mounts") > 0) {
+            split(line, f, " ");
+            if (f[3] == "squashfs" || f[4] ~ /(^|,)ro(,|$)/) ro[f[2]] = 1;
+        }
+        close("/proc/mounts");
+    }
     {
         dev = $1; total_kb = $2; used_kb = $3; avail_kb = $4;
         mount = $6;
         for (i = 7; i <= NF; i++) mount = mount " " $i;
         if (mount ~ /^\/(proc|sys|dev|run|snap)(\/|$)/) next;
+        if (mount in ro && mount != "/") next;
         if (dev ~ /^(tmpfs|devtmpfs|proc|sysfs|cgroup|overlay|shm|none|udev|rootfs)$/) next;
         if (total_kb + 0 <= 0) next;
         if (total_kb + 0 < 2097152 && mount != "/") next;
