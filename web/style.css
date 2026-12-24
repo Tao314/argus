@@ -162,9 +162,9 @@ a { color: var(--primary-text); }
  * 运行时间 / Agent 行；Swap / 磁盘 I/O / 进程 / Agent / 规格进默认
  * 收起的展开层。桌面端 ≥900px 两列网格；手机端单列。 */
 .page.overview-page { max-width: 1320px; }
-/* 统计卡片：总数 / 正常 / 警告 / 异常（严重 + 离线），四张一行。等宽
+/* 统计卡片：总数 + 正常 / 警告 / 异常 / 离线四类，五张一行。等宽
  * 等高（网格拉伸），内容垂直与水平都居中；标签行只留图标 + 文字，大数字在下。 */
-.stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px; }
+.stat-cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 8px; margin-bottom: 12px; }
 .stat-card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; min-width: 0; display: flex; flex-direction: column; justify-content: center; align-items: center; }
 .sc-label { display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; }
 .sc-ico { font-style: normal; font-weight: 700; }
@@ -173,6 +173,7 @@ a { color: var(--primary-text); }
 .sc-ok { color: var(--ok); }
 .sc-warn { color: var(--warn); }
 .sc-crit { color: var(--crit); }
+.sc-off { color: var(--off); }
 .sc-num { display: block; font-size: 28px; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
 .hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
 .hosts-head h2 { margin: 0; }

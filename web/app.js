@@ -426,7 +426,7 @@
   // a 0 here would claim "no hosts" while the first load is still
   // in flight (or failed), which is exactly the 2026-12-24 report.
   function setStatsPlaceholder() {
-    ["#stat-total", "#stat-normal", "#stat-warning", "#stat-abnormal", "#hosts-count"]
+    ["#stat-total", "#stat-normal", "#stat-warning", "#stat-abnormal", "#stat-offline", "#hosts-count"]
       .forEach(function (s) { var e = $(s); if (e) e.textContent = "–"; });
   }
   function renderOverviewLoading() {
@@ -637,10 +637,12 @@
     $("#stat-total").textContent = hosts.length;
     $("#stat-normal").textContent = counts.Normal;
     $("#stat-warning").textContent = counts.Warning;
-    // Fourth stat card is "abnormal" (Critical + Offline), so the four
-    // cards always add up to the total. The label row carries only the
-    // icon + text (no count — the big number below is the count).
-    $("#stat-abnormal").textContent = counts.Critical + counts.Offline;
+    // Four status categories (Tristan 2026-12-25): Normal / Warning /
+    // Abnormal (Critical only) / Offline counted separately, so the
+    // four add up to the total. The label row carries only the icon +
+    // text (no count — the big number below is the count).
+    $("#stat-abnormal").textContent = counts.Critical;
+    $("#stat-offline").textContent = counts.Offline;
     var oh = $("#overview-hint"), dh = $("#deleted-hint");
     if (oh) oh.style.display = deletedView ? "none" : "";
     if (dh) dh.style.display = deletedView ? "" : "none";
