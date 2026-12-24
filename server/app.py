@@ -574,6 +574,7 @@ def report(agent_id: str, body: ReportBatch, request: Request,
     if body.host_info is not None:
         hi = body.host_info
         host.hostname = hi.hostname or host.hostname
+        host.os = hi.os or host.os
         host.cpu_model = hi.cpu_model or host.cpu_model
         host.cpu_cores = hi.cpu_cores or host.cpu_cores
         host.cpu_threads = hi.cpu_threads or host.cpu_threads

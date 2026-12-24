@@ -1,5 +1,5 @@
 #!/bin/sh
-# Argus Agent (sh) — lightweight Linux client, no resident process.
+# Argus Agent (sh) — lightweight Linux/FreeBSD client, no resident process.
 #
 # Run by two cron entries offset by 30 seconds:
 #   * * * * * /path/argus-agent.sh >/dev/null 2>&1 # argus-agent
@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.5"
+ARGUS_AGENT_SH_VERSION="0.2.6"
 
 VERBOSE=0
 case "${1:-}" in
@@ -113,6 +113,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 NOW=$(date +%s)
+OS_NAME=$(uname -s 2>/dev/null || echo Linux)
+case "$OS_NAME" in
+    FreeBSD) OS_LC="freebsd" ;;
+    *) OS_NAME="Linux"; OS_LC="linux" ;;
+esac
 
 # --- auto-update rollback guard -------------------------------------
 # update_pending holds the swap epoch. last_ok is written after every
@@ -392,8 +397,98 @@ done
 PREV="$STATE_DIR/counters"
 [ -f "$PREV" ] || : > "$PREV"
 
-# One awk pass over /proc. Output: key=value lines, numbers or "null",
-# plus the raw counters to persist for the next run.
+# One awk pass over /proc (Linux) or sysctl/netstat (FreeBSD).
+# Output: key=value lines, numbers or "null", plus the raw counters
+# to persist for the next run. Same keys, same counter file, both OSes.
+if [ "$OS_NAME" = "FreeBSD" ]; then
+    fb_cp=$(sysctl -n kern.cp_time 2>/dev/null)
+    fb_load=$(sysctl -n vm.loadavg 2>/dev/null)
+    fb_physmem=$(sysctl -n hw.physmem 2>/dev/null)
+    fb_pagesize=$(sysctl -n hw.pagesize 2>/dev/null)
+    fb_pg_total=$(sysctl -n vm.stats.vm.v_page_count 2>/dev/null)
+    fb_pg_free=$(sysctl -n vm.stats.vm.v_free_count 2>/dev/null)
+    fb_pg_inact=$(sysctl -n vm.stats.vm.v_inactive_count 2>/dev/null)
+    fb_pg_cache=$(sysctl -n vm.stats.vm.v_cache_count 2>/dev/null)
+    fb_boot=$(sysctl -n kern.boottime 2>/dev/null | sed -n 's/.*{ sec = \([0-9]*\).*/\1/p')
+    fb_swap=$(swapinfo -k 2>/dev/null | awk 'NR>1 && $2 ~ /^[0-9]+$/ { t+=$2; u+=$3 } END { print t+0, u+0 }')
+    fb_iface=$(route -n get default 2>/dev/null | awk '/interface:/ { print $2; exit }')
+    fb_net=$(netstat -ibn 2>/dev/null | awk -v want="$fb_iface" '
+        $3 ~ /^<Link/ {
+            if (want != "" && $1 == want) { print $8, $11, $1; found=1; exit }
+            if ($1 !~ /^lo/) { rx+=$8; tx+=$11; have=1 }
+        }
+        END { if (!found && have) print rx, tx, "sum-non-lo" }')
+    COLLECTED=$(awk -v now="$NOW" -v prevfile="$PREV" \
+        -v cp="$fb_cp" -v load="$fb_load" -v physmem="$fb_physmem" \
+        -v pagesize="$fb_pagesize" -v pg_total="$fb_pg_total" \
+        -v pg_free="$fb_pg_free" -v pg_inact="$fb_pg_inact" -v pg_cache="$fb_pg_cache" \
+        -v boot="$fb_boot" -v swap="$fb_swap" -v net="$fb_net" '
+    function rate(cur, old, dt, scale) {
+        if (cur == "" || old == "" || dt <= 0 || dt > 3600 || cur < old) return "null";
+        return sprintf("%.3f", (cur - old) * scale / dt);
+    }
+    BEGIN {
+        while ((getline line < prevfile) > 0) { split(line, kv, "="); prev[kv[1]] = kv[2]; }
+        close(prevfile);
+        dt = (prev["epoch"] == "" ? 0 : now - prev["epoch"]);
+        # kern.cp_time: user nice system interrupt idle (all CPUs summed)
+        n = split(cp, c, /[ \t]+/);
+        cpu_user = c[1] + c[2]; cpu_sys = c[3] + c[4]; cpu_idle = c[5];
+        cpu_total = cpu_user + cpu_sys + cpu_idle;
+        cpu_pct = "null"; user_pct = "null"; sys_pct = "null";
+        if (n >= 5 && prev["cpu_total"] != "" && dt > 0 && dt <= 3600) {
+            dtotal = cpu_total - prev["cpu_total"];
+            if (dtotal > 0 && cpu_user >= prev["cpu_user"] && cpu_sys >= prev["cpu_sys"] \
+                && cpu_idle >= prev["cpu_idle"]) {
+                cpu_pct = sprintf("%.2f", 100 * (1 - (cpu_idle - prev["cpu_idle"]) / dtotal));
+                user_pct = sprintf("%.2f", 100 * (cpu_user - prev["cpu_user"]) / dtotal);
+                sys_pct = sprintf("%.2f", 100 * (cpu_sys - prev["cpu_sys"]) / dtotal);
+            }
+        }
+        # memory: total from page count (fallback physmem);
+        # available = free + inactive + cache pages
+        mem_total = (pg_total > 0 && pagesize > 0) ? pg_total * pagesize : physmem + 0;
+        mem_avail = (pg_free + pg_inact + pg_cache) * pagesize;
+        mem_pct = "null"; mem_used_gb = "null"; mem_total_gb = "null";
+        if (mem_total > 0) {
+            used = mem_total - mem_avail; if (used < 0) used = 0;
+            mem_pct = sprintf("%.2f", 100 * used / mem_total);
+            mem_used_gb = sprintf("%.3f", used / 1e9);
+            mem_total_gb = sprintf("%.3f", mem_total / 1e9);
+        }
+        split(swap, sw, /[ \t]+/);
+        swap_pct = "null"; swap_total_gb = "null";
+        if (sw[1] > 0) {
+            swap_pct = sprintf("%.2f", 100 * sw[2] / sw[1]);
+            swap_total_gb = sprintf("%.3f", sw[1] * 1024 / 1e9);
+        } else if (swap != "") { swap_pct = "0"; swap_total_gb = "0"; }
+        gsub(/[{}]/, "", load); sub(/^[ \t]+/, "", load); split(load, l, /[ \t]+/);
+        load1 = (l[1] == "" ? "null" : l[1]); load5 = (l[2] == "" ? "null" : l[2]);
+        load15 = (l[3] == "" ? "null" : l[3]);
+        uptime = (boot > 0 && now > boot) ? now - boot : "null";
+        split(net, nt, /[ \t]+/);
+        iface = nt[3]; net_rx = nt[1]; net_tx = nt[2];
+        if (prev["iface"] != "" && prev["iface"] != iface) {
+            net_rx_mbps = "null"; net_tx_mbps = "null";
+        } else {
+            net_rx_mbps = rate(net_rx, prev["net_rx"], dt, 8 / 1e6);
+            net_tx_mbps = rate(net_tx, prev["net_tx"], dt, 8 / 1e6);
+        }
+        printf "cpu_pct=%s\ncpu_user_pct=%s\ncpu_system_pct=%s\n", cpu_pct, user_pct, sys_pct;
+        printf "steal_pct=null\niowait_pct=null\n";
+        printf "mem_pct=%s\nmem_used_gb=%s\nmem_total_gb=%s\n", mem_pct, mem_used_gb, mem_total_gb;
+        printf "swap_pct=%s\nswap_total_gb=%s\n", swap_pct, swap_total_gb;
+        printf "load1=%s\nload5=%s\nload15=%s\nuptime_sec=%s\n", load1, load5, load15, uptime;
+        printf "net_rx_mbps=%s\nnet_tx_mbps=%s\n", net_rx_mbps, net_tx_mbps;
+        printf "disk_read_mbps=null\ndisk_write_mbps=null\n";
+        printf "iface=%s\n", iface;
+        printf "epoch=%d\ncpu_total=%s\ncpu_user=%s\ncpu_sys=%s\ncpu_idle=%s\n", \
+            now, cpu_total, cpu_user, cpu_sys, cpu_idle;
+        printf "cpu_iowait=0\ncpu_steal=0\nnet_rx=%s\nnet_tx=%s\n", net_rx, net_tx;
+        printf "disk_r=\ndisk_w=\n";
+    }
+    ')
+else
 COLLECTED=$(awk -v now="$NOW" -v prevfile="$PREV" '
     function rate(cur, old, dt, scale) {
         if (old == "" || dt <= 0 || dt > 3600 || cur < old) return "null";
@@ -532,6 +627,7 @@ COLLECTED=$(awk -v now="$NOW" -v prevfile="$PREV" '
         printf "disk_r=%s\ndisk_w=%s\n", disk_r, disk_w;
     }
 ')
+fi
 
 cpu_pct=null; cpu_user_pct=null; cpu_system_pct=null; steal_pct=null; iowait_pct=null
 mem_pct=null; mem_used_gb=null; mem_total_gb=0; swap_pct=null; swap_total_gb=0
@@ -566,6 +662,22 @@ if [ "$DISK_INTERVAL" -gt 0 ] && [ -f "$STATE_DIR/disks.cache" ] && [ -f "$STATE
     fi
 fi
 if [ -z "$DISKS_JSON" ]; then
+if [ "$OS_NAME" = "FreeBSD" ]; then
+# Shared hosts: the full mount list is the host pool, not this
+# account. Report only the mount holding $HOME (quota lives there).
+DISKS_JSON=$(df -P -k "${HOME:-/}" 2>/dev/null | tail -n +2 | awk '
+    NR == 1 {
+        total_kb = $2; used_kb = $3; avail_kb = $4; mount = $6;
+        for (i = 7; i <= NF; i++) mount = mount " " $i;
+        if (total_kb + 0 <= 0) { print "[]"; exit }
+        pct = (used_kb + avail_kb > 0) ? 100 * used_kb / (used_kb + avail_kb) : 0;
+        gsub(/\\/, "\\\\", mount); gsub(/"/, "\\\"", mount);
+        printf "[{\"mount\":\"%s\",\"pct\":%.2f,\"used_gb\":%.3f,\"total_gb\":%.3f}]", \
+            mount, pct, used_kb * 1024 / 1e9, total_kb * 1024 / 1e9;
+    }
+    END { if (NR == 0) print "[]" }
+')
+else
 DISKS_JSON=$(df -P -k 2>/dev/null | tail -n +2 | while read -r dev total used avail cap mount; do
     [ -d "$mount" ] && printf '%s %s %s %s %s %s\n' "$dev" "$total" "$used" "$avail" "$cap" "$mount"
 done | awk '
@@ -606,6 +718,7 @@ done | awk '
         printf "[%s]", out;
     }
 ')
+fi
 [ -n "$DISKS_JSON" ] || DISKS_JSON="[]"
 if [ "$DISK_INTERVAL" -gt 0 ]; then
     printf '%s' "$DISKS_JSON" > "$STATE_DIR/disks.cache" 2>/dev/null
@@ -615,6 +728,16 @@ fi
 
 # --- host info ---------------------------------------------------------
 HOSTNAME=$(hostname 2>/dev/null || cat /proc/sys/kernel/hostname 2>/dev/null || echo "")
+if [ "$OS_NAME" = "FreeBSD" ]; then
+CPU_MODEL=$(sysctl -n hw.model 2>/dev/null)
+CPU_CORES=$(sysctl -n hw.ncpu 2>/dev/null); CPU_THREADS="$CPU_CORES"
+CPU_MHZ=$(sysctl -n dev.cpu.0.freq 2>/dev/null)
+if [ -z "$CPU_MHZ" ]; then
+    tsc=$(sysctl -n machdep.tsc_freq 2>/dev/null)
+    case "$tsc" in ''|*[!0-9]*) CPU_MHZ=0 ;; *) CPU_MHZ=$((tsc / 1000000)) ;; esac
+fi
+OS_ID="freebsd"; OS_VER=$(uname -r 2>/dev/null)
+else
 CPU_MODEL=$(awk -F': ' '/^model name/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
 [ -n "$CPU_MODEL" ] || CPU_MODEL=$(awk -F': ' '/^(Model|Hardware)/ { print $2; exit }' /proc/cpuinfo 2>/dev/null)
 CPU_THREADS=$(grep -c '^processor' /proc/cpuinfo 2>/dev/null || echo 0)
@@ -643,15 +766,118 @@ if [ -f /etc/os-release ]; then
     OS_ID=$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"')
     OS_VER=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n 1 | tr -d '"')
 fi
+fi
 json_escape() {
     printf '%s' "$1" | tr -d '\000-\037' | sed 's/\\/\\\\/g; s/"/\\"/g'
 }
+
+# --- cgroup quota overlay (Linux containers) ---------------------------
+# In a container /proc shows the host. When a cgroup memory/CPU limit
+# is set, report against the quota instead: memory total/used from
+# memory.max/current, core count from cpu.max, CPU% normalised to
+# the quota. No limit -> host numbers unchanged. One generic rule.
+if [ "$OS_NAME" = "Linux" ] && [ -r /proc/self/cgroup ]; then
+    CG_MEM_MAX=""; CG_MEM_CUR=""; CG_CPU_CORES=""
+    cg_v2=$(awk -F: '$1 == "0" { print $3; exit }' /proc/self/cgroup 2>/dev/null)
+    if [ -n "$cg_v2" ]; then
+        cg_dir="/sys/fs/cgroup${cg_v2%/}"
+        while :; do
+            if [ -z "$CG_MEM_MAX" ] && [ -r "$cg_dir/memory.max" ]; then
+                v=$(cat "$cg_dir/memory.max" 2>/dev/null)
+                case "$v" in ''|max|*[!0-9]*) ;; *)
+                    CG_MEM_MAX="$v"; CG_MEM_CUR=$(cat "$cg_dir/memory.current" 2>/dev/null) ;;
+                esac
+            fi
+            if [ -r "$cg_dir/cpu.max" ]; then
+                set -- $(cat "$cg_dir/cpu.max" 2>/dev/null)
+                if [ "${1:-}" != "max" ] && [ -n "${1:-}" ] && [ -n "${2:-}" ]; then
+                    q=$(awk -v a="$1" -v b="$2" 'BEGIN { if (b > 0) printf "%.4f", a / b }')
+                    if [ -n "$q" ]; then
+                        if [ -z "$CG_CPU_CORES" ] || awk -v a="$q" -v b="$CG_CPU_CORES" 'BEGIN { exit !(a < b) }'; then
+                            CG_CPU_CORES="$q"
+                        fi
+                    fi
+                fi
+            fi
+            [ "$cg_dir" = "/sys/fs/cgroup" ] && break
+            cg_parent=$(dirname "$cg_dir")
+            [ "$cg_parent" = "$cg_dir" ] && break
+            cg_dir="$cg_parent"
+        done
+    else
+        cg_mem=$(awk -F: '$2 ~ /(^|,)memory(,|$)/ { print $3; exit }' /proc/self/cgroup 2>/dev/null)
+        cg_cpu=$(awk -F: '$2 ~ /(^|,)cpu(,|$)/ { print $3; exit }' /proc/self/cgroup 2>/dev/null)
+        if [ -n "$cg_mem" ] && [ -r "/sys/fs/cgroup/memory$cg_mem/memory.limit_in_bytes" ]; then
+            v=$(cat "/sys/fs/cgroup/memory$cg_mem/memory.limit_in_bytes" 2>/dev/null)
+            case "$v" in ''|*[!0-9]*) ;; *)
+                if [ "$v" -lt 4611686018427387904 ] 2>/dev/null; then
+                    CG_MEM_MAX="$v"
+                    CG_MEM_CUR=$(cat "/sys/fs/cgroup/memory$cg_mem/memory.usage_in_bytes" 2>/dev/null)
+                fi ;;
+            esac
+        fi
+        if [ -n "$cg_cpu" ] && [ -r "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_quota_us" ]; then
+            quota=$(cat "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_quota_us" 2>/dev/null)
+            period=$(cat "/sys/fs/cgroup/cpu$cg_cpu/cpu.cfs_period_us" 2>/dev/null)
+            case "$quota" in ''|*[!0-9-]*) quota=-1 ;; esac
+            case "$period" in ''|*[!0-9]*) period=0 ;; esac
+            if [ "$quota" -gt 0 ] 2>/dev/null && [ "$period" -gt 0 ] 2>/dev/null; then
+                CG_CPU_CORES=$(awk -v a="$quota" -v b="$period" 'BEGIN { printf "%.4f", a / b }')
+            fi
+        fi
+    fi
+    # memory: only when the limit is below host total
+    if [ -n "$CG_MEM_MAX" ]; then
+        cg_out=$(awk -v max="$CG_MEM_MAX" -v cur="${CG_MEM_CUR:-0}" -v host_gb="$mem_total_gb" 'BEGIN {
+            if (host_gb == "null" || max / 1e9 < host_gb * 0.99) {
+                used = cur; if (used > max) used = max; if (used < 0) used = 0;
+                printf "%.2f %.3f %.3f", 100 * used / max, used / 1e9, max / 1e9;
+            }
+        }')
+        if [ -n "$cg_out" ]; then
+            set -- $cg_out; mem_pct="$1"; mem_used_gb="$2"; mem_total_gb="$3"
+        fi
+    fi
+    # CPU: quota below visible cores -> cores = quota, CPU% rescaled
+    if [ -n "$CG_CPU_CORES" ]; then
+        cg_out=$(awk -v q="$CG_CPU_CORES" -v host="$CPU_CORES" \
+            -v pct="$cpu_pct" -v up="$cpu_user_pct" -v sp="$cpu_system_pct" 'BEGIN {
+            if (q > 0 && host > 0 && q < host) {
+                f = host / q;
+                printf "%s %s %s %s", q, \
+                    (pct == "null" ? "null" : sprintf("%.2f", (pct * f > 100 ? 100 : pct * f))), \
+                    (up == "null" ? "null" : sprintf("%.2f", (up * f > 100 ? 100 : up * f))), \
+                    (sp == "null" ? "null" : sprintf("%.2f", (sp * f > 100 ? 100 : sp * f)));
+            }
+        }')
+        if [ -n "$cg_out" ]; then
+            set -- $cg_out
+            CPU_CORES=$(printf '%s' "$1" | sed 's/\.\{0,1\}0*$//')
+            CPU_THREADS="$CPU_CORES"
+            cpu_pct="$2"; cpu_user_pct="$3"; cpu_system_pct="$4"
+        fi
+    fi
+fi
+
+# --- numeric guards: payload JSON must always be valid -----------------
+is_num() { awk -v v="$1" 'BEGIN { exit !(v ~ /^-?[0-9]+(\.[0-9]+)?$/) }'; }
+for _v in cpu_pct cpu_user_pct cpu_system_pct steal_pct iowait_pct mem_pct \
+          mem_used_gb swap_pct load1 load5 load15 net_rx_mbps net_tx_mbps \
+          disk_read_mbps disk_write_mbps uptime_sec; do
+    eval "_val=\$$_v"
+    is_num "$_val" || eval "$_v=null"
+done
+is_num "$mem_total_gb" || mem_total_gb=0
+is_num "$swap_total_gb" || swap_total_gb=0
+is_num "$CPU_CORES" || CPU_CORES=0
+is_num "$CPU_THREADS" || CPU_THREADS=0
+is_num "$CPU_MHZ" || CPU_MHZ=0
 
 TS=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
 BATCH_ID="sh-$NOW-$$"
 PAYLOAD="$STATE_DIR/.payload.$$"
 cat > "$PAYLOAD" <<EOF
-{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"linux","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"disks":$DISKS_JSON}]}
+{"batch_id":"$BATCH_ID","agent_version":"$ARGUS_AGENT_SH_VERSION","restart_count":0,"spool_backlog":$spool_count,"host_info":{"hostname":"$(json_escape "$HOSTNAME")","os":"$OS_NAME","platform":"$(json_escape "$OS_ID")","platform_version":"$(json_escape "$OS_VER")","cpu_model":"$(json_escape "$CPU_MODEL")","cpu_cores":$CPU_CORES,"cpu_threads":$CPU_THREADS,"cpu_mhz":$CPU_MHZ,"mem_total_gb":$mem_total_gb,"swap_total_gb":$swap_total_gb},"points":[{"ts":"$TS","cpu_pct":$cpu_pct,"cpu_user_pct":$cpu_user_pct,"cpu_system_pct":$cpu_system_pct,"mem_pct":$mem_pct,"mem_used_gb":$mem_used_gb,"swap_pct":$swap_pct,"load1":$load1,"load5":$load5,"load15":$load15,"steal_pct":$steal_pct,"iowait_pct":$iowait_pct,"net_rx_mbps":$net_rx_mbps,"net_tx_mbps":$net_tx_mbps,"disk_read_mbps":$disk_read_mbps,"disk_write_mbps":$disk_write_mbps,"uptime_sec":$uptime_sec,"disks":$DISKS_JSON}]}
 EOF
 
 say "✓ 采集完成: CPU ${cpu_pct}% 内存 ${mem_pct}% Load $load1/$load5/$load15 网络 ↓${net_rx_mbps} ↑${net_tx_mbps} Mbps"

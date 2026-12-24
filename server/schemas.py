@@ -7,7 +7,7 @@ class HostCreate(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     os: str = ""
     arch: str = ""
-    cpu_cores: int = 0
+    cpu_cores: float = 0
     mem_total_gb: float = 0.0
     metric_scope: str = "host"  # 'host' | 'container' (container = local only)
 
@@ -35,8 +35,8 @@ class HostInfo(BaseModel):
     platform: str = ""
     platform_version: str = ""
     cpu_model: str = ""
-    cpu_cores: int = 0
-    cpu_threads: int = 0
+    cpu_cores: float = 0
+    cpu_threads: float = 0
     cpu_mhz: float = 0.0
     mem_total_gb: float = 0.0
     swap_total_gb: float = 0.0

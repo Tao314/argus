@@ -1,5 +1,5 @@
 #!/bin/sh
-# Argus Agent (sh) one-click install for Linux.
+# Argus Agent (sh) one-click install for Linux/FreeBSD.
 #
 #   curl -fsSL <centre>/install-sh.sh | sh -s -- --centre <centre> <agent-id> <one-time-token>
 #
@@ -50,12 +50,21 @@ fail() { printf '  ✗ %s\n' "$*" >&2; }
 [ -n "$AGENT_ID" ] || { fail "缺少 agent-id（中心页面添加机器后生成）。"; exit 1; }
 [ -n "$TOKEN" ] || { fail "缺少一次性 token（中心页面添加机器后生成，只能用一次）。"; exit 1; }
 CENTRE="${CENTRE%/}"
-[ "$(id -u)" -eq 0 ] || { fail "请用 root 或 sudo 运行（要写配置与 crontab）。"; exit 1; }
-[ "$(uname -s)" = "Linux" ] || { fail "只支持 Linux，本机是 $(uname -s)。"; exit 1; }
-
-INSTALL_DIR="${ARGUS_INSTALL_DIR:-/usr/local/bin}"
-CONFIG_DIR="${ARGUS_CONFIG_DIR:-/etc/argus-agent}"
-DATA_DIR="${ARGUS_DATA_DIR:-/var/lib/argus-agent}"
+case "$(uname -s)" in
+    Linux|FreeBSD) ;;
+    *) fail "只支持 Linux/FreeBSD，本机是 $(uname -s)。"; exit 1 ;;
+esac
+# Root: system dirs. Non-root (shared hosting): everything under
+# $HOME/.argus-agent, user crontab — no sudo needed.
+if [ "$(id -u)" -eq 0 ]; then
+    DEF_INSTALL=/usr/local/bin; DEF_CONFIG=/etc/argus-agent; DEF_DATA=/var/lib/argus-agent
+else
+    [ -n "${HOME:-}" ] || { fail "非 root 且没有 HOME，无法确定安装目录。"; exit 1; }
+    DEF_INSTALL="$HOME/.argus-agent/bin"; DEF_CONFIG="$HOME/.argus-agent"; DEF_DATA="$HOME/.argus-agent/state"
+fi
+INSTALL_DIR="${ARGUS_INSTALL_DIR:-$DEF_INSTALL}"
+CONFIG_DIR="${ARGUS_CONFIG_DIR:-$DEF_CONFIG}"
+DATA_DIR="${ARGUS_DATA_DIR:-$DEF_DATA}"
 AGENT="$INSTALL_DIR/argus-agent.sh"
 CONFIG="$CONFIG_DIR/config"
 

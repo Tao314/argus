@@ -24,7 +24,7 @@ class Host(Base):
     name: Mapped[str] = mapped_column(String(128))
     os: Mapped[str] = mapped_column(String(64), default="")
     arch: Mapped[str] = mapped_column(String(32), default="")
-    cpu_cores: Mapped[int] = mapped_column(Integer, default=0)
+    cpu_cores: Mapped[float] = mapped_column(Float, default=0)
     mem_total_gb: Mapped[float] = mapped_column(Float, default=0.0)
     # 'host' = real machine, 'container' = container-local metrics only.
     metric_scope: Mapped[str] = mapped_column(String(16), default="host")
@@ -32,8 +32,8 @@ class Host(Base):
     # report; empty = an older Agent that does not send them yet).
     hostname: Mapped[str] = mapped_column(String(128), default="")
     cpu_model: Mapped[str] = mapped_column(String(128), default="")
-    cpu_cores: Mapped[int] = mapped_column(Integer, default=0)
-    cpu_threads: Mapped[int] = mapped_column(Integer, default=0)
+    cpu_cores: Mapped[float] = mapped_column(Float, default=0)
+    cpu_threads: Mapped[float] = mapped_column(Float, default=0)
     cpu_mhz: Mapped[float] = mapped_column(Float, default=0.0)
     swap_total_gb: Mapped[float] = mapped_column(Float, default=0.0)
     # Address the last report came from (first X-Forwarded-For hop, else

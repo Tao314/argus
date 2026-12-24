@@ -330,12 +330,12 @@ pub struct Host {
     pub name: String,
     pub os: String,
     pub arch: String,
-    pub cpu_cores: i64,
+    pub cpu_cores: f64,
     pub mem_total_gb: f64,
     pub metric_scope: String,
     pub hostname: String,
     pub cpu_model: String,
-    pub cpu_threads: i64,
+    pub cpu_threads: f64,
     pub cpu_mhz: f64,
     pub swap_total_gb: f64,
     pub last_report_ip: String,
@@ -890,7 +890,7 @@ pub async fn register_host(
     let name = req_str(&m, "name", 1, 128)?;
     let os = opt_str(&m, "os", "")?;
     let arch = opt_str(&m, "arch", "")?;
-    let cpu_cores = opt_int(&m, "cpu_cores", 0)?;
+    let cpu_cores = opt_float(&m, "cpu_cores", 0.0)?;
     let mem_total_gb = opt_float(&m, "mem_total_gb", 0.0)?;
     let metric_scope_raw = opt_str(&m, "metric_scope", "host")?;
     let metric_scope = if metric_scope_raw == "host" || metric_scope_raw == "container" {
@@ -1049,10 +1049,11 @@ pub async fn report(
     let host_info = match m.get("host_info") {
         None | Some(Value::Null) => None,
         Some(Value::Object(o)) => Some((
+            opt_str(o, "os", "")?,
             opt_str(o, "hostname", "")?,
             opt_str(o, "cpu_model", "")?,
-            opt_int(o, "cpu_cores", 0)?,
-            opt_int(o, "cpu_threads", 0)?,
+            opt_float(o, "cpu_cores", 0.0)?,
+            opt_float(o, "cpu_threads", 0.0)?,
             opt_float(o, "cpu_mhz", 0.0)?,
             opt_float(o, "mem_total_gb", 0.0)?,
             opt_float(o, "swap_total_gb", 0.0)?,
@@ -1169,18 +1170,20 @@ pub async fn report(
             peer.ip().to_string()
         };
         let report_ip = if report_ip.is_empty() { host.last_report_ip.clone() } else { report_ip };
-        let (hostname, cpu_model, hi_cores, cpu_threads, cpu_mhz, hi_mem, swap_total) =
+        let (hi_os, hostname, cpu_model, hi_cores, cpu_threads, cpu_mhz, hi_mem, swap_total) =
             match &host_info {
-                Some((hn, cm, cc, ct, mhz, mem, swap)) => (
+                Some((os, hn, cm, cc, ct, mhz, mem, swap)) => (
+                    if os.is_empty() { host.os.clone() } else { os.clone() },
                     if hn.is_empty() { host.hostname.clone() } else { hn.clone() },
                     if cm.is_empty() { host.cpu_model.clone() } else { cm.clone() },
-                    if *cc == 0 { host.cpu_cores } else { *cc },
-                    if *ct == 0 { host.cpu_threads } else { *ct },
+                    if *cc == 0.0 { host.cpu_cores } else { *cc },
+                    if *ct == 0.0 { host.cpu_threads } else { *ct },
                     if *mhz == 0.0 { host.cpu_mhz } else { *mhz },
                     if *mem == 0.0 { host.mem_total_gb } else { *mem },
                     if *swap == 0.0 { host.swap_total_gb } else { *swap },
                 ),
                 None => (
+                    host.os.clone(),
                     host.hostname.clone(), host.cpu_model.clone(), host.cpu_cores,
                     host.cpu_threads, host.cpu_mhz, host.mem_total_gb, host.swap_total_gb,
                 ),
@@ -1195,12 +1198,12 @@ pub async fn report(
                 hostname=?4, cpu_model=?5, cpu_cores=?6, cpu_threads=?7, cpu_mhz=?8,
                 mem_total_gb=?9, swap_total_gb=?10, sample_interval_sec=?11,
                 report_interval_sec=?12, restart_count=?13,
-                spool_backlog=?14
-             WHERE id=?15",
+                spool_backlog=?14, os=?15
+             WHERE id=?16",
             params![
                 now_db, new_agent_version, report_ip, hostname, cpu_model, hi_cores,
                 cpu_threads, cpu_mhz, hi_mem, swap_total, sample_sec, report_sec,
-                restart_count, spool_backlog, host.id
+                restart_count, spool_backlog, hi_os, host.id
             ],
         )
         .map_err(|e| err(500, &e.to_string()))?;
@@ -1395,7 +1398,7 @@ fn overview_payload(conn: &Connection, tenant: &str, deleted: bool) -> Value {
             "swap_pct": latest.get("swap_pct").cloned().unwrap_or(Value::Null),
             "disk_read_mbps": latest.get("disk_read_mbps").cloned().unwrap_or(Value::Null),
             "disk_write_mbps": latest.get("disk_write_mbps").cloned().unwrap_or(Value::Null),
-            "cpu_cores": opt_nonzero_i(host.cpu_cores),
+            "cpu_cores": opt_nonzero_f(host.cpu_cores),
             "cpu_model": opt_nonempty(&host.cpu_model),
             "mem_total_gb": opt_nonzero_f(host.mem_total_gb),
             "swap_total_gb": opt_nonzero_f(host.swap_total_gb),
@@ -1537,8 +1540,8 @@ pub async fn host_detail(
         "host_info": {
             "hostname": opt_nonempty(&host.hostname),
             "cpu_model": opt_nonempty(&host.cpu_model),
-            "cpu_cores": opt_nonzero_i(host.cpu_cores),
-            "cpu_threads": opt_nonzero_i(host.cpu_threads),
+            "cpu_cores": opt_nonzero_f(host.cpu_cores),
+            "cpu_threads": opt_nonzero_f(host.cpu_threads),
             "cpu_mhz": opt_nonzero_f(host.cpu_mhz),
             "mem_total_gb": opt_nonzero_f(host.mem_total_gb),
             "swap_total_gb": opt_nonzero_f(host.swap_total_gb),
