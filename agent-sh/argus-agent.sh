@@ -32,7 +32,7 @@
 # SHA-256 verified, syntax-checked, atomically swapped in with a .bak
 # kept. If the new script never runs after the swap, the .bak is
 # restored. Versions only move up.
-ARGUS_AGENT_SH_VERSION="0.2.10"
+ARGUS_AGENT_SH_VERSION="0.2.11"
 
 VERBOSE=0
 case "${1:-}" in
@@ -772,7 +772,8 @@ if [ -f /etc/os-release ]; then
     OS_ID=$(sed -n 's/^ID=//p' /etc/os-release | head -n 1 | tr -d '"')
     OS_VER=$(sed -n 's/^VERSION_ID=//p' /etc/os-release | head -n 1 | tr -d '"')
     OS_DISTRO=$(sed -n 's/^NAME=//p' /etc/os-release | head -n 1 | tr -d '"')
-    OS_DISTRO=${OS_DISTRO% GNU/Linux}; OS_DISTRO=${OS_DISTRO% Linux}
+    OS_DISTRO=${OS_DISTRO% GNU/Linux}; OS_DISTRO=${OS_DISTRO% Linux}; OS_DISTRO=${OS_DISTRO% OS}
+    case "$OS_VER" in [0-9]*) ;; *) OS_VER="" ;; esac
 elif command -v getprop >/dev/null 2>&1; then
     OS_ID="android"; OS_VER=$(getprop ro.build.version.release 2>/dev/null); OS_DISTRO="Android"
 fi
