@@ -2366,7 +2366,7 @@
     bindAuth();
     bindSettings();
     $("#btn-back").addEventListener("click", function () { go("#/overview"); });
-    $("#nav-overview").addEventListener("click", function () { go("#/overview"); });
+    $("#brand").addEventListener("click", function () { go("#/overview"); });
     $("#nav-settings").addEventListener("click", function () { go("#/settings"); });
     document.addEventListener("visibilitychange", function () {
       if (!document.hidden) route(); // hidden-tab timers may be throttled; refresh on return

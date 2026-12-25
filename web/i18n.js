@@ -3,7 +3,6 @@
   var DICT = {
     zh: {
       app_name: "Argus 百眼",
-      nav_overview: "总览",
       nav_settings: "设置",
       logout: "退出登录",
       login_title: "登录 Argus",
@@ -263,7 +262,6 @@
     },
     en: {
       app_name: "Argus",
-      nav_overview: "Overview",
       nav_settings: "Settings",
       logout: "Log out",
       login_title: "Sign in to Argus",

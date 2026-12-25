@@ -56,7 +56,7 @@ a { color: var(--primary-text); }
   background: var(--card); border-bottom: 1px solid var(--border);
   padding: 12px 16px; position: sticky; top: 0; z-index: 10;
 }
-.brand { font-size: 16px; font-weight: 700; white-space: nowrap; }
+.brand { font-size: 16px; font-weight: 700; white-space: nowrap; cursor: pointer; }
 .topbar nav { display: flex; gap: 6px; }
 .topbar .spacer { flex: 1; }
 .user-chip { font-size: 12px; color: var(--muted); }
