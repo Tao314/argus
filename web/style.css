@@ -5,7 +5,7 @@
   --sub-bg: #F9FAFB;
   --text: #344054;
   --muted: #667085;
-  --faint: #98A2B3;
+  --faint: #646F82; /* AA on white/bg/sub-bg (was #98A2B3, 2.58:1) */
   --disabled: #B8C0CC;
   --border: #EAECF0;
   --border-strong: #D0D5DD;
@@ -17,6 +17,17 @@
   --input-focus-border: #8BAEDB;
   --input-focus-ring: #E5EFFD;
   --secondary-bg: #F3F4F6;
+  --secondary-hover: #E5E7EB;
+  /* Text-only status colors, darkened to WCAG AA. The bars keep the
+   * Bootstrap fills below untouched (Tristan 2026-12-25); only text
+   * sitting on white / tinted badge backgrounds uses these. */
+  --sc-ok-text: #449d44; --sc-warn-text: #B87716; --sc-crit-text: #c9302c; --sc-off-text: #7b8794;
+  --ok-text: #46684F; --warn-text: #7D5A24; --crit-text: #A44740; --off-text: #57606E;
+  /* Pill fills: darker than the bars so white 12px text reaches AA
+   * (white on the bar gradient was 2.48-3.41:1). */
+  --pill-on: linear-gradient(to bottom, #357A38 0, #2F6B33 100%); --pill-on-border: #2F6B33;
+  --pill-off: linear-gradient(to bottom, #5F6B7A 0, #525D6B 100%); --pill-off-border: #525D6B;
+  --pct-label: #101828; --pct-label-bg: rgba(255,255,255,.72);
   /* 状态色（低饱和偏灰调） */
   --ok: #557967; --ok-bg: #E8F0EB; --ok-border: #C8D9CD;
   --warn: #9A7135; --warn-bg: #F5EEDC; --warn-border: #E5D4AE;
@@ -29,8 +40,13 @@
   --off: #667085; --off-bg: #EAECF0; --off-border: #D0D5DD; --off-bar: #7B8794;
   --danger: #B42318; --danger-hover: #912018; --danger-bg: #F8E8E6; --danger-border: #E2B8B4;
   /* 曲线色 */
+  /* Chart palette: single source of truth. app.js reads these
+   * variables (CHART_COLORS) instead of keeping a second copy. */
   --c-cpu: #5879A8; --c-mem: #8A6FA8; --c-disk: #B08A4E;
   --c-rx: #4D8C83; --c-tx: #B66B7B; --c-load: #6B7280; --c-ping: #738B58;
+  --c-user: #8A6FA8; --c-system: #4D8C83; --c-iowait: #B08A4E;
+  --c-steal: #B66B7B; --c-swap: #B66B7B; --c-read: #5879A8; --c-write: #B66B7B;
+  --c-load1: #6B7280; --c-load5: #5879A8; --c-load15: #8A6FA8;
   --grid: #EAECF0;
   --radius: 12px;
   --gap: 12px;
@@ -46,6 +62,8 @@ h2 { font-size: 16px; margin: 0 0 8px; }
 h3 { font-size: 14px; margin: 0 0 8px; }
 p { margin: 0 0 8px; }
 a { color: var(--primary-text); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+:focus-visible { outline: 2px solid var(--primary); outline-offset: 2px; }
 .muted { color: var(--muted); font-size: 12px; }
 .faint { color: var(--faint); font-size: 12px; }
 .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; font-size: 12px; }
@@ -56,7 +74,7 @@ a { color: var(--primary-text); }
   background: var(--card); border-bottom: 1px solid var(--border);
   padding: 12px 16px; position: sticky; top: 0; z-index: 10;
 }
-.brand { font-size: 16px; font-weight: 700; white-space: nowrap; cursor: pointer; }
+.brand { font: inherit; font-size: 16px; font-weight: 700; white-space: nowrap; cursor: pointer; background: none; border: 0; padding: 0; color: inherit; }
 .topbar nav { display: flex; gap: 6px; }
 .topbar .spacer { flex: 1; }
 .user-chip { font-size: 12px; color: var(--muted); }
@@ -101,7 +119,7 @@ a { color: var(--primary-text); }
 .btn-primary { background: var(--primary); color: #fff; }
 .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
 .btn-secondary { background: var(--secondary-bg); color: var(--text); }
-.btn-secondary:hover:not(:disabled) { background: #E5E7EB; }
+.btn-secondary:hover:not(:disabled) { background: var(--secondary-hover); }
 .btn-tertiary { background: transparent; color: var(--muted); height: 36px; padding: 0 10px; }
 .btn-tertiary:hover:not(:disabled) { color: var(--text); background: var(--secondary-bg); }
 .btn-danger { background: var(--danger); color: #fff; }
@@ -149,10 +167,10 @@ a { color: var(--primary-text); }
   border-radius: 8px; border: 1px solid; white-space: nowrap;
 }
 .badge .bi { font-style: normal; font-weight: 700; }
-.badge-normal { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
-.badge-warning { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
-.badge-critical { color: var(--crit); background: var(--crit-bg); border-color: var(--crit-border); }
-.badge-offline { color: var(--off); background: var(--off-bg); border-color: var(--off-border); }
+.badge-normal { color: var(--ok-text); background: var(--ok-bg); border-color: var(--ok-border); }
+.badge-warning { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+.badge-critical { color: var(--crit-text); background: var(--crit-bg); border-color: var(--crit-border); }
+.badge-offline { color: var(--off-text); background: var(--off-bg); border-color: var(--off-border); }
 
 /* ---------- 总览：卡片布局（设计稿结构，配色 A） ----------
  * 一台机子一张卡片：4px 状态色顶栏 + 状态底色顶栏（名称 + 规格 +
@@ -170,12 +188,14 @@ a { color: var(--primary-text); }
 .sc-ico { font-style: normal; font-weight: 700; }
 .sc-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .sc-total { color: var(--primary); }
-/* Stat-card colors match the bars below (same Bootstrap values,
- * Tristan 2026-12-25): green/yellow/red/grey. */
-.sc-ok { color: #449d44; }
-.sc-warn { color: #ec971f; }
-.sc-crit { color: #c9302c; }
-.sc-off { color: #7b8794; }
+/* Stat-card colors match the bars below (same Bootstrap family,
+ * Tristan 2026-12-25): green/yellow/red/grey. Text uses the
+ * darkened --sc-*-text tokens so the big numbers and icons reach
+ * AA for large text (yellow #ec971f on white was 2.33:1). */
+.sc-ok { color: var(--sc-ok-text); }
+.sc-warn { color: var(--sc-warn-text); }
+.sc-crit { color: var(--sc-crit-text); }
+.sc-off { color: var(--sc-off-text); }
 .sc-num { display: block; font-size: 28px; line-height: 1.25; font-weight: 700; font-variant-numeric: tabular-nums; }
 .hosts-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin: 0 2px 8px; }
 .hosts-head h2 { margin: 0; }
@@ -252,7 +272,8 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .page.detail-page { max-width: 1440px; }
 .tab-bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 12px; }
 .tab-bar .selector { max-width: 100%; overflow-x: auto; }
-.si-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer; }
+.si-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.si-toggle { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; text-align: left; }
 .si-head h2 { margin: 0; }
 .si-chevron { color: var(--muted); font-size: 14px; flex-shrink: 0; }
 .si-group { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
@@ -271,7 +292,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 8px; font-size: 12px; color: var(--muted); }
 .legend-item i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 4px; }
-.legend-item[data-key] { cursor: pointer; }
+button.legend-item { font: inherit; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; }
 .legend-item.off { opacity: .45; }
 .legend-item.off .legend-label { text-decoration: line-through; }
 
@@ -313,8 +334,14 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   /* 统计卡片五张一行（手机不撑破）：minmax(0,1fr) 强制等宽收缩，
    * 收紧内边距/间距/字号，360px 屏每卡约 64px 也放得下。 */
   .stat-cards { gap: 6px; }
-  .stat-card { padding: 8px 2px; }
-  .sc-label { font-size: 10px; gap: 2px; max-width: 100%; }
+  .stat-card { padding: 8px 0; }
+  /* 11px floor; tight gap/padding so English labels fit 360px. */
+  .sc-label { font-size: 11px; gap: 1px; max-width: 100%; }
+  /* Touch targets >= 40px on mobile (desktop sizes unchanged). */
+  .btn-xs { height: 40px; padding: 0 12px; }
+  .btn-sm, .btn-tertiary { height: 40px; }
+  .selector button { height: 40px; }
+  .expand-btn { min-width: 40px; min-height: 40px; }
   .sc-num { font-size: 22px; }
   /* 卡片底部：运行时间另起一行，Agent 跟在它后面。 */
   .hf-break { display: block; flex-basis: 100%; height: 0; }
@@ -346,13 +373,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .td-name { font-weight: 400; max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
 .td-net { font-size: 12px; }
 .pill { display: inline-block; min-width: 44px; padding: 2px 10px; border-radius: 6px; font-size: 12px; font-weight: 400; border: 1px solid; }
-.pill-on { color: #fff; background: var(--bar-ok); border-color: #449d44; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
-.pill-off { color: #fff; background: var(--bar-off); border-color: #7b8794; text-shadow: 0 -1px 0 rgba(0,0,0,.2); }
+.pill-on { color: #fff; background: var(--pill-on); border-color: var(--pill-on-border); }
+.pill-off { color: #fff; background: var(--pill-off); border-color: var(--pill-off-border); }
 .pctbar { position: relative; height: 18px; background: var(--border); border-radius: 4px; overflow: hidden; font-variant-numeric: tabular-nums; }
-/* The display tick evaluates the interpolation at 10 fps; this
-   100 ms linear transition just bridges consecutive frames. A long
-   glide restarted every second (the old 1000 ms) made velocity
-   jump at each restart and read as not smooth. */
+/* The display tick evaluates the interpolation once a second;
+   this .6s ease transition glides the bar between ticks. */
 /* ss-style bar: plain fill, ease glide (Bootstrap progress-bar
    timing). No stripes (Tristan, 2026-12-24). */
 .pctbar > i { display: block; height: 100%; background: var(--bar-ok);
@@ -360,7 +385,7 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .pctbar.warn > i { background: var(--bar-warn); }
 .pctbar.crit > i { background: var(--bar-crit); }
 .pctbar.off > i { background: var(--bar-off); transition: none; }
-.pctbar > span { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 400; color: var(--text); }
+.pctbar > span { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 0 4px; border-radius: 3px; background: var(--pct-label-bg); line-height: 15px; font-size: 12px; font-weight: 400; color: var(--pct-label); }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }
   .overview-table { font-size: 12px; }
@@ -369,7 +394,15 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
   .overview-table th:nth-child(4) { width: 16%; }
   .overview-table th:nth-child(7) { width: 24%; }
   .overview-table th:nth-child(9) { width: 18%; }
-  .overview-table th, .overview-table td { padding: 6px 4px; }
+  .overview-table th { padding: 6px 4px; }
+  /* Row is the tap target into detail: keep it >= 40px tall. */
+  .overview-table td { padding: 11px 4px; }
   .td-name { max-width: 96px; }
   .pill { min-width: 38px; padding: 2px 6px; }
+}
+
+/* Reduced motion: no bar glide / expand rotation; app.js also
+ * paints whole real values instead of interpolating. */
+@media (prefers-reduced-motion: reduce) {
+  .bar > i, .pctbar > i, .expand-btn { transition: none; }
 }

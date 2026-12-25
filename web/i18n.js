@@ -259,7 +259,9 @@
       cleanup_pending: "等待 Agent 自我清理",
       reissued_ok: "已生成新的安装命令，旧 Token 已失效。",
       host_deleted_ok: "已删除，Agent 会在下一次上报时自我删除。",
-      deleted_empty: "没有已删除的机器。"
+      deleted_empty: "没有已删除的机器。",
+      host_now_offline: "{name} 已离线",
+      host_back_online: "{name} 已恢复在线"
     },
     en: {
       app_name: "Argus",
@@ -519,7 +521,9 @@
       cleanup_pending: "Waiting for Agent self-cleanup",
       reissued_ok: "A new install command was issued; the old token no longer works.",
       host_deleted_ok: "Deleted. The Agent will delete itself on its next report.",
-      deleted_empty: "No deleted hosts."
+      deleted_empty: "No deleted hosts.",
+      host_now_offline: "{name} is now offline",
+      host_back_online: "{name} is back online"
     }
   };
   var LANG_KEY = "argus_lang";

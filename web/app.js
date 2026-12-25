@@ -79,17 +79,24 @@
   // (GET /api/hosts returns it); defaults to the 10 s sample interval.
   var pollMs = 2000; // ss mechanism: poll every 2 s
   // Display tick, in ms: interpolation is evaluated once a second
-  // (Tristan 2026-12-24: digits move every second, integer labels,
-  // bar .6s ease; 10 fps flickered, 2 s-only felt static). The 2 s
+  // (Tristan 2026-12-24: digits move every second, one-decimal
+  // labels, bar .6s ease; 10 fps flickered, 2 s-only felt static).
+  // The 2 s
   // poll still fetches new real points.
   var DISPLAY_MS = 1000;
-  // Current sample interval in seconds (from the latest /api/hosts).
-  var sampleSec = 10;
   var STATUS_ORDER = { Offline: 0, Critical: 1, Warning: 2, Normal: 3 };
   var STATUS_ICON = { Normal: "✓", Warning: "⚠", Critical: "✖", Offline: "⊘" };
   var STATUS_CLASS = { Normal: "normal", Warning: "warning", Critical: "critical", Offline: "offline" };
   var pollTimer = null;
   var displayTimer = null;
+  var reducedMotion = !!(window.matchMedia &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+  if (window.matchMedia) {
+    var rmQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    if (rmQuery.addEventListener) rmQuery.addEventListener("change", function (e) {
+      reducedMotion = e.matches;
+    });
+  }
   var currentView = "login";
   var overviewSig = ""; // host set + statuses; rebuild cards only when it changes
   // Key ("hosts" / "deleted" / "public") whose data is currently
@@ -100,7 +107,6 @@
   // during the 23 s cold load on 2026-12-24.
   var overviewRenderedKey = "";
   var overviewNeedsPaint = false; // grid just rebuilt: paint once after syncPlayback
-  var playback = {}; // agent_id -> {batchId, points, idx, step, sampleSec, host}
   var detailSig = ""; // agent_id + status + batch_id + tab + range; rebuild detail only when it changes
   var currentDetailId = null;
   var showDeleted = false;
@@ -142,9 +148,61 @@
   function toast(msg) {
     var old = $(".toast"); if (old) old.remove();
     var el = document.createElement("div");
-    el.className = "toast"; el.textContent = msg;
+    el.className = "toast"; el.setAttribute("role", "status"); el.textContent = msg;
     document.body.appendChild(el);
     setTimeout(function () { el.remove(); }, 3000);
+  }
+
+  // Screen-reader announcements for host offline/recovery flips
+  // only. The per-second numbers are never announced.
+  function announceStatus(msg) {
+    var el = $("#live-status"); if (!el) return;
+    el.textContent = "";
+    setTimeout(function () { el.textContent = msg; }, 50);
+  }
+  /* Unified modal focus management for all five dialogs: aria-modal
+   * + labelledby, focus first (or opts.focus) on open, Esc closes,
+   * Tab cycles inside, focus returns to the opener on close.
+   * Returns the close function; backdrop click also closes. */
+  var modalSeq = 0;
+  function openModal(back, opts) {
+    opts = opts || {};
+    var prevFocus = document.activeElement;
+    var modal = back.querySelector(".modal");
+    var title = back.querySelector("h2");
+    if (modal) {
+      modal.setAttribute("aria-modal", "true");
+      if (title) {
+        if (!title.id) title.id = "modal-title-" + (++modalSeq);
+        modal.setAttribute("aria-labelledby", title.id);
+      }
+    }
+    document.body.appendChild(back);
+    function close() {
+      if (!back.isConnected) return;
+      back.remove();
+      document.removeEventListener("keydown", onKey, true);
+      if (prevFocus && prevFocus.isConnected && prevFocus.focus) prevFocus.focus();
+    }
+    function focusables() {
+      return $all('button, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])', back)
+        .filter(function (el) { return !el.disabled && el.getClientRects().length; });
+    }
+    function onKey(e) {
+      if (e.key === "Escape") { e.preventDefault(); close(); return; }
+      if (e.key !== "Tab") return;
+      var f = focusables(); if (!f.length) return;
+      var first = f[0], last = f[f.length - 1];
+      if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+      else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+      else if (!back.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    }
+    document.addEventListener("keydown", onKey, true);
+    back.addEventListener("click", function (e) { if (e.target === back) close(); });
+    back._close = close;
+    var initial = opts.focus ? $(opts.focus, back) : focusables()[0];
+    if (initial) initial.focus();
+    return close;
   }
 
   /* ---------- API ---------- */
@@ -237,7 +295,12 @@
     if (view === "settings") renderSettings();
   }
   function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
-  function restartPoll(fn) { stopPoll(); pollTimer = setInterval(fn, pollMs); }
+  // Polling pauses in a background tab (fetch + display tick);
+  // visibility return re-routes, which restarts both and refreshes.
+  function restartPoll(fn) {
+    stopPoll();
+    if (!document.hidden) pollTimer = setInterval(fn, pollMs);
+  }
   function stopDisplay() { if (displayTimer) { clearTimeout(displayTimer); displayTimer = null; } }
   // Strict 1 s cadence (Tristan 2026-12-24: digits seemed not to move
   // once a second): align to the wall-clock second boundary with a
@@ -248,19 +311,14 @@
   // async arrival painted off-phase between ticks.
   function startDisplay() {
     stopDisplay();
+    if (document.hidden) return;
     var delay = DISPLAY_MS - (Date.now() % DISPLAY_MS);
     displayTimer = setTimeout(function tick() {
       displayTick();
       displayTimer = setTimeout(tick, DISPLAY_MS - (Date.now() % DISPLAY_MS));
     }, delay);
   }
-  // The centre may change the sample interval from the settings page;
-  // the fetch interval follows it. An illegal or missing value keeps
-  // the 10 s default.
-  function applyPollInterval(sample, fn) {
-    sampleSec = (sample >= 2 && sample <= 60) ? sample : 10;
-    // Poll rate is fixed at 2 s (ss mechanism), not sample-driven.
-  }
+  // Poll rate is fixed at 2 s (ss mechanism), not sample-driven.
   function go(hash) { location.hash = hash; }
   function route() {
     // Public page: /public/<token> opens the overview read-only,
@@ -323,7 +381,7 @@
   function statusBadge(status) {
     var cls = STATUS_CLASS[status] || "offline";
     var label = t("status_" + cls);
-    return '<span class="badge badge-' + cls + '"><i class="bi">' +
+    return '<span class="badge badge-' + cls + '"><i class="bi" aria-hidden="true">' +
       (STATUS_ICON[status] || "⊘") + "</i>" + esc(label) + "</span>";
   }
   // Per-bar color follows its own value against the ss.tao314.top
@@ -473,7 +531,6 @@
     api("/api/hosts" + (showDeleted ? "?deleted=1" : "")).then(function (data) {
       if (key !== overviewKey()) return; // view switched mid-flight; stale
       overviewRenderedKey = key;
-      applyPollInterval(data.sample_interval_sec, loadOverview);
       renderOverview(data.hosts || [], showDeleted);
       syncPlayback(data.hosts || []);
     }).catch(function (e) {
@@ -496,7 +553,6 @@
     api("/api/public/" + encodeURIComponent(publicToken) + "/hosts").then(function (data) {
       if (key !== overviewKey()) return;
       overviewRenderedKey = key;
-      applyPollInterval(data.sample_interval_sec, loadPublic);
       renderOverview(data.hosts || [], false);
       syncPlayback(data.hosts || []);
     }).catch(function () {
@@ -566,21 +622,22 @@
   }
   function overviewTableHTML(hosts) {
     var head = "<thead><tr>" +
-      "<th>" + esc(t("th_status")) + "</th><th>" + esc(t("th_node")) + "</th>" +
-      '<th class="col-desk">' + esc(t("th_system")) + "</th>" +
-      "<th>" + esc(t("th_location")) + "</th>" +
-      '<th class="col-desk">' + esc(t("th_uptime")) + "</th>" +
-      '<th class="col-desk">' + esc(t("th_load")) + "</th>" +
-      "<th>" + esc(t("th_net")) + "</th>" +
-      '<th class="col-desk">' + esc(t("th_traffic")) + "</th>" +
-      '<th>CPU</th><th class="col-desk">' + esc(t("memory")) + "</th>" +
-      '<th class="col-desk">' + esc(t("th_disk")) + "</th></tr></thead>";
+      '<th scope="col">' + esc(t("th_status")) + '</th><th scope="col">' + esc(t("th_node")) + "</th>" +
+      '<th scope="col" class="col-desk">' + esc(t("th_system")) + "</th>" +
+      '<th scope="col">' + esc(t("th_location")) + "</th>" +
+      '<th scope="col" class="col-desk">' + esc(t("th_uptime")) + "</th>" +
+      '<th scope="col" class="col-desk">' + esc(t("th_load")) + "</th>" +
+      '<th scope="col">' + esc(t("th_net")) + "</th>" +
+      '<th scope="col" class="col-desk">' + esc(t("th_traffic")) + "</th>" +
+      '<th scope="col">CPU</th><th scope="col" class="col-desk">' + esc(t("memory")) + "</th>" +
+      '<th scope="col" class="col-desk">' + esc(t("th_disk")) + "</th></tr></thead>";
     var rows = hosts.map(function (h) {
       var off = h.status === "Offline";
       var pill = off
         ? '<span class="pill pill-off" data-field="pill">' + esc(t("pill_offline")) + "</span>"
         : '<span class="pill pill-on" data-field="pill">' + esc(t("pill_online")) + "</span>";
-      return '<tr class="host-row-el' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '">' +
+      return '<tr class="host-row-el' + (off ? " offline" : "") + '" data-id="' + esc(h.agent_id) + '"' +
+        (publicMode ? "" : ' tabindex="0"') + ">" +
         "<td>" + pill + "</td>" +
         '<td class="td-name" title="' + esc(h.name) + '">' + esc(h.name) + "</td>" +
         '<td class="col-desk" data-field="tsys">' + esc(systemText(h)) + "</td>" +
@@ -600,7 +657,7 @@
   // below. The three columns share the row equally (flex:1, min-width:0
   // in CSS), so a label or a value can never paint over its neighbours
   // — the old mobile table's 56px fixed columns did exactly that.
-  // The <i> keeps the 100 ms linear width transition from style.css
+  // The <i> keeps the .6s ease width transition from style.css
   // (.bar > i); the offline bar (.bar.off) has transition:none.
   function metricBlock(field, value, status, label, tail) {
     var pct = value == null ? 0 : Math.max(0, Math.min(100, value));
@@ -666,7 +723,7 @@
     var grid = $("#hosts-grid");
     if (!hosts.length) {
       grid.innerHTML = '<div class="card empty">' + esc(deletedView ? t("deleted_empty") : t("no_hosts")) + "</div>";
-      overviewSig = ""; playback = {};
+      overviewSig = "";
       return;
     }
     // Rebuild the cards only when the host set or a status changes.
@@ -702,9 +759,13 @@
       overviewNeedsPaint = true;
       grid.innerHTML = overviewTableHTML(hosts);
       $all(".host-row-el", grid).forEach(function (el) {
-        el.addEventListener("click", function () {
+        function open() {
           if (publicMode) return;
           go("#/hosts/" + encodeURIComponent(el.getAttribute("data-id")));
+        }
+        el.addEventListener("click", open);
+        el.addEventListener("keydown", function (e) {
+          if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); }
         });
       });
       return;
@@ -720,12 +781,12 @@
       var off = h.status === "Offline";
       var cls = STATUS_CLASS[h.status] || "offline";
       var badge = deletedView
-        ? '<span class="badge badge-offline"><i class="bi">⊘</i>' + esc(t("deleted_badge")) + "</span>"
+        ? '<span class="badge badge-offline"><i class="bi" aria-hidden="true">⊘</i>' + esc(t("deleted_badge")) + "</span>"
         : statusBadge(h.status);
       var spec = specText(h);
       if (h.last_report_ip) {
         spec += (spec ? " · " : "") +
-          '<span class="hc-ip mono" data-copy="' + esc(h.last_report_ip) + '" title="' + esc(h.last_report_ip) + '">' +
+          '<span class="hc-ip mono" role="button" tabindex="0" data-copy="' + esc(h.last_report_ip) + '" title="' + esc(h.last_report_ip) + '">' +
           esc(h.last_report_ip) + "</span>";
       }
       if (deletedView) {
@@ -735,7 +796,7 @@
       }
       var expanded = !!expandedHosts[h.agent_id];
       return '<article class="host-card st-' + cls + (off ? " offline" : "") + (expanded ? " expanded" : "") +
-        '" data-id="' + esc(h.agent_id) + '">' +
+        '" data-id="' + esc(h.agent_id) + '" tabindex="0" aria-label="' + esc(h.name) + '">' +
         '<div class="hc-top" aria-hidden="true"></div>' +
         '<div class="hc-head"><div class="hc-title">' +
         '<b class="hc-name" title="' + esc(h.name) + '">' + esc(h.name) + "</b>" +
@@ -785,6 +846,9 @@
       });
     });
     $all("[data-copy]", grid).forEach(function (el) {
+      el.addEventListener("keydown", function (e) {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); el.click(); }
+      });
       el.addEventListener("click", function (e) {
         e.stopPropagation();
         var ip = el.getAttribute("data-copy");
@@ -818,38 +882,20 @@
     if (xb) xb.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
-  /* ---------- interpolated playback (overview + public) ----------
-   * The Agent samples every sample interval (default 10 s) but reports
-   * one batch per report interval (default 120 s), so without playback
-   * the numbers would only move once per batch. The backend returns the
-   * latest batch's real points; the frontend plays them back at
-   * display-frame rate (DISPLAY_MS) so bars glide like a live feed.
-   * Playback is Catmull-Rom spline + Ornstein-Uhlenbeck noise, NOT
-   * linear: a straight line between two real points moves at a dead
-   * constant speed and looks fake. The spline (4 points, endpoints
-   * clamped) eases in and out of each real point, and a slow
-   * mean-reverting (OU) wobble is added on top — white noise would
-   * jitter every second and look faker. The wobble's size comes from
-   * each metric's own recent spread (std dev over the batch): CPU /
-   * Load / network get a visible wobble, memory / disk barely move,
-   * because their real values barely move. The wobble is capped at
-   * 20% of the current segment's real-point difference (or 20% of the
-   * local std dev when the segment is flat), so it never fakes a spike.
-   * This is DISPLAY interpolation only: the real measurement is still
-   * one sample per sample interval. A real point is always shown
-   * exactly when its time comes (step boundary, no noise added); when
-   * the batch runs out we hold the last real point -- never extrapolate
-   * past the data. A new batch restarts playback from its first real
-   * point and resets the wobble, so a late batch snaps to real values
-   * at once: no drift, no accumulated error. Offline cards/hosts never
-   * play: they keep last-known values. Percentages are clamped to
-   * [0, 100], rates and loads to >= 0; uptime is never wobbled.
-   * Network is interpolated as the per-sample rate (the backend stores
-   * rates, not cumulative counters). Missing values stay N/A: a null
-   * endpoint falls back to the other endpoint, never to a faked 0.
-   * Fetching (every sample interval) only brings new batches; the 1 s
-   * display timer does all the moving. Polling keeps running in a
-   * background tab; browsers may throttle hidden-tab timers, so we
+  /* ---------- interpolated display values (overview + public) ----------
+   * The Agent samples every sample interval but reports in batches,
+   * so without interpolation the numbers would only move when a new
+   * batch lands. interpValues() evaluates a Catmull-Rom spline
+   * between the two real points bracketing a display clock that
+   * lags one segment behind real time, plus a capped OU wobble
+   * sized from each metric's own recent spread. It never
+   * extrapolates past the latest real point (a late report holds
+   * the latest value), passes exactly through real points at
+   * segment boundaries, and offline hosts keep last-known values.
+   * Percentages clamp to [0, 100], rates/loads to >= 0; missing
+   * values stay N/A, never a faked 0.
+   * Fetching (2 s poll) only brings new batches; the 1 s display
+   * timer does all the moving. Both pause in a background tab and
    * refresh immediately on visibility return. */
   function lerpNum(a, b, frac) {
     if (a == null) return b;
@@ -898,17 +944,6 @@
     });
     return sig;
   }
-  function interpPoint(pm1, p0, p1, p2, frac) {
-    // Smoothstep easing between the two real points only: no spline
-    // overshoot, no direction reversals (ss-style ease glide).
-    var e = frac * frac * (3 - 2 * frac);
-    var pt = { disk_mount: p0.disk_mount };
-    PLAY_METRICS.forEach(function (m) {
-      pt[m.k] = lerpNum(p0[m.k], p1[m.k], e);
-    });
-    pt.uptime_sec = lerpNum(p0.uptime_sec, p1.uptime_sec, e);
-    return pt;
-  }
   // OU wobble, stepped by dt seconds per call (one display frame).
   // ou[k] mean-reverts to 0 with rate OU_THETA; diffusion is sized
   // so its stationary std is σ at any frame rate. Clamped to 20% of
@@ -923,91 +958,6 @@
     mem_pct: 0.3, disk_pct: 0.2, swap_pct: 0.3,
     load1: 0.35, load5: 0.25, load15: 0.2
   };
-  function applyNoise(st, pt, p0, p1) {
-    // No synthetic wobble: ss-style calm. Values move only between
-    // real points; fake jitter made digits dance (Tristan, 12-24).
-    return pt;
-  }
-  // The point to display right now, without stepping: the next real
-  // point exactly at its boundary, a splined + wobbled point in
-  // between, or the last real point once the batch runs out.
-  function currentPoint(st) {
-    var n = st.points.length;
-    if (st.idx >= n - 1) return st.points[n - 1];
-    var frac = st.step / st.sampleSec;
-    if (frac === 0) return st.points[st.idx];
-    var pm1 = st.points[st.idx - 1] || st.points[st.idx];
-    var p2 = st.points[st.idx + 2] || st.points[st.idx + 1];
-    var pt = interpPoint(pm1, st.points[st.idx], st.points[st.idx + 1], p2, frac);
-    return applyNoise(st, pt, st.points[st.idx], st.points[st.idx + 1]);
-  }
-
-  // Sparse hosts (sh client: one point per 30 s report) have no batch
-  // segment to play back. They use delayed interpolation instead:
-  // the display clock runs one segment (last point gap, ~30 s)
-  // behind real time, so the value shown is always between the last
-  // two real points, moving every second and passing exactly through
-  // each real point. Never extrapolates past the latest point; if a
-  // report is late the display holds the latest real value.
-  // clockOffsetMs (agent ts minus centre receipt time) keeps the
-  // display aligned even if the agent clock skews from the browser.
-  function pointMs(p) { var t = Date.parse(p.ts); return isNaN(t) ? null : t; }
-  function isSparse(pts) {
-    if (pts.length < 2) return pts.length === 1;
-    var gaps = [];
-    for (var i = 1; i < pts.length; i++) {
-      var a = pointMs(pts[i - 1]), b = pointMs(pts[i]);
-      if (a != null && b != null && b > a) gaps.push(b - a);
-    }
-    if (!gaps.length) return false;
-    gaps.sort(function (x, y) { return x - y; });
-    var median = gaps[Math.floor(gaps.length / 2)];
-    return median > sampleSec * 1500;
-  }
-  function sparsePoint(st) {
-    var pts = st.points, n = pts.length;
-    if (n < 2) return pts[0];
-    var tLast = pointMs(pts[n - 1]), tPrev = pointMs(pts[n - 2]);
-    if (tLast == null || tPrev == null) return pts[n - 1];
-    var gap = Math.min(300000, Math.max(5000, tLast - tPrev));
-    var target = Date.now() + (st.clockOffsetMs || 0) - gap;
-    if (target <= pointMs(pts[0])) return pts[0];
-    if (target >= tLast) return pts[n - 1];
-    var i = n - 2;
-    while (i > 0 && pointMs(pts[i]) > target) i--;
-    var t0 = pointMs(pts[i]), t1 = pointMs(pts[i + 1]);
-    if (t0 == null || t1 == null || t1 <= t0) return pts[i + 1];
-    var frac = (target - t0) / (t1 - t0);
-    if (frac <= 0) return pts[i];
-    if (frac >= 1) return pts[i + 1];
-    var pm1 = pts[i - 1] || pts[i];
-    var p2 = pts[i + 2] || pts[i + 1];
-    var pt = interpPoint(pm1, pts[i], pts[i + 1], p2, frac);
-    // Wobble fades to zero at segment boundaries so the display
-    // passes exactly through each real point.
-    var noisy = applyNoise(st, Object.assign({}, pt), pts[i], pts[i + 1]);
-    var fade = Math.sin(Math.PI * frac);
-    PLAY_METRICS.forEach(function (m) {
-      if (pt[m.k] != null && noisy[m.k] != null) {
-        pt[m.k] = pt[m.k] + (noisy[m.k] - pt[m.k]) * fade;
-      }
-    });
-    return pt;
-  }
-  // Advance one display frame (step is fractional seconds into the
-  // current segment), then return the point to display.
-  function advanceState(st) {
-    if (st.sparse) return sparsePoint(st);
-    var n = st.points.length;
-    if (st.idx < n - 1) {
-      st.step += DISPLAY_MS / 1000;
-      while (st.step >= st.sampleSec && st.idx < n - 1) {
-        st.idx += 1; st.step -= st.sampleSec;
-      }
-      if (st.idx >= n - 1) st.step = 0;
-    }
-    return currentPoint(st);
-  }
   function displayTick() {
     // Overview only: the detail page is static history and never ticks.
     if (currentView === "overview") overviewTick();
@@ -1026,7 +976,7 @@
     if (lastHosts.length) paintStatCounts(counts);
   }
   // Interpolated display values between two REAL points (Tristan,
-  // 2026-12-24): ss-like effect -- integer labels that change
+  // 2026-12-24): ss-like effect -- one-decimal labels that change
   // gradually, bar gliding with .6s ease, no stripes -- but our
   // real points are 30 s apart, so the display clock lags one
   // segment behind and linearly interpolates between the two
@@ -1038,9 +988,22 @@
     "net_tx_mbps", "load1", "load5", "load15", "swap_pct",
     "disk_read_mbps", "disk_write_mbps"];
   function interpValues(h, nowMs) {
+    if (reducedMotion) return h; // whole real values, no glide
     var pts = (h.points || []).filter(function (p) { return p && p.ts; });
     if (pts.length < 2 || h.status === "Offline") return h;
-    var ts = pts.map(function (p) { return Date.parse(p.ts); });
+    // Date.parse + batchSigma only change when a new batch lands
+    // (2 s poll); cache them on the host instead of recomputing
+    // every 1 s tick. syncPlayback carries the cache across polls.
+    var cacheKey = pts.length + ":" + pts[0].ts + ":" + pts[pts.length - 1].ts;
+    var cache = h._interpCache;
+    if (!cache || cache.key !== cacheKey) {
+      cache = h._interpCache = {
+        key: cacheKey,
+        ts: pts.map(function (p) { return Date.parse(p.ts); }),
+        sig: batchSigma(pts)
+      };
+    }
+    var ts = cache.ts;
     if (ts.some(isNaN)) return h;
     var seg = (ts[ts.length - 1] - ts[ts.length - 2]) / 1000;
     if (!(seg >= 5 && seg <= 300)) seg = 30;
@@ -1059,7 +1022,7 @@
     // above the original full value, faded to zero at segment ends,
     // capped at 60% -- alive like real 1 s sampling.
     var pm1 = pts[i - 1] || pts[i], p2 = pts[i + 2] || pts[i + 1];
-    var sig = batchSigma(pts);
+    var sig = cache.sig;
     if (!h._ou) h._ou = {};
     var dt = h._ouT ? Math.min(5, Math.max(0.1, (nowMs - h._ouT) / 1000)) : 1;
     h._ouT = nowMs;
@@ -1097,9 +1060,18 @@
     // host objects, and losing _ou/_ouT reset the wobble every 2 s.
     var prev = {};
     lastHosts.forEach(function (h) { prev[h.agent_id] = h; });
+    // Announce offline/recovery flips (not first load, not the
+    // deleted view) to the visually-hidden live region.
+    if (!showDeleted && lastHosts.length) hosts.forEach(function (h) {
+      var p = prev[h.agent_id];
+      if (!p || p.status === h.status) return;
+      if (h.status === "Offline") announceStatus(t("host_now_offline").replace("{name}", h.name));
+      else if (p.status === "Offline") announceStatus(t("host_back_online").replace("{name}", h.name));
+    });
     hosts.forEach(function (h) {
       var p = prev[h.agent_id];
       if (p && p._ou) { h._ou = p._ou; h._ouT = p._ouT; }
+      if (p && p._interpCache) h._interpCache = p._interpCache;
     });
     lastHosts = hosts;
     // First paint after a grid rebuild: paint bars + counts from
@@ -1127,14 +1099,18 @@
   var serverInfoCollapsed = true;
   function detailRange() { return detailRangeValue; }
   // §18 unified chart palette (muted, Argus palette A family).
-  var CHART_COLORS = {
-    cpu: "#5879A8", user: "#8A6FA8", system: "#4D8C83",
-    iowait: "#B08A4E", steal: "#B66B7B", mem: "#8A6FA8",
-    swap: "#B66B7B", rx: "#4D8C83", tx: "#B66B7B",
-    disk: "#B08A4E", read: "#5879A8", write: "#B66B7B",
-    load1: "#6B7280", load5: "#5879A8", load15: "#8A6FA8",
-    ping: "#738B58"
-  };
+  // Single source of truth: the --c-* variables in style.css :root.
+  function cssVar(name) {
+    return getComputedStyle(document.documentElement)
+      .getPropertyValue(name).trim();
+  }
+  var CHART_COLORS = {};
+  ["cpu", "user", "system", "iowait", "steal", "mem", "swap", "rx",
+   "tx", "disk", "read", "write", "load1", "load5", "load15", "ping"
+  ].forEach(function (k) { CHART_COLORS[k] = cssVar("--c-" + k) || "#6B7280"; });
+  var CHART_AXIS = cssVar("--faint") || "#646F82";
+  var CHART_GRID = cssVar("--grid") || "#EAECF0";
+  var CHART_BG = cssVar("--bg") || "#F5F6F8";
   var CHART_W = 600, CHART_H = 200, CHART_PL = 46, CHART_PR = 10, CHART_PT = 10, CHART_PB = 22;
   // X-axis labels adapt to the range (§7): short ranges HH:MM, 12h/24h
   // hours, 72h/7d date + hour, 15d–6m date, 1y–6y month.
@@ -1304,30 +1280,30 @@
     if (firstTs - from > (to - from) * 0.05) {
       var gx1 = X(pts[0].ts);
       if (gx1 - pl > 8) {
-        out += '<rect x="' + pl + '" y="' + CHART_PT + '" width="' + (gx1 - pl).toFixed(1) + '" height="' + (vh - CHART_PT - CHART_PB) + '" fill="#F5F6F8"/>';
+        out += '<rect x="' + pl + '" y="' + CHART_PT + '" width="' + (gx1 - pl).toFixed(1) + '" height="' + (vh - CHART_PT - CHART_PB) + '" fill="' + CHART_BG + '"/>';
         if (gx1 - pl > 70) {
-          out += '<text x="' + ((pl + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="#98A2B3">' + esc(t("no_data")) + '</text>';
+          out += '<text x="' + ((pl + gx1) / 2).toFixed(1) + '" y="' + (CHART_PT + 16) + '" text-anchor="middle" font-size="11" fill="' + CHART_AXIS + '">' + esc(t("no_data")) + '</text>';
         }
       }
     }
     ticks.forEach(function (tv) {
       var y = Y(tv, "left");
-      out += '<line x1="' + pl + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
-      out += '<text x="' + (pl - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="#98A2B3">' + esc(leftFmt(tv)) + "</text>";
+      out += '<line x1="' + pl + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr) + '" y2="' + y.toFixed(1) + '" stroke="' + CHART_GRID + '" stroke-width="1"/>';
+      out += '<text x="' + (pl - 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="11" fill="' + CHART_AXIS + '">' + esc(leftFmt(tv)) + "</text>";
     });
     // Right-axis ticks: short tick marks + labels at the right edge,
     // no second set of gridlines (they would cross the left grid).
     if (hasRight) {
       [0, topR / 3, 2 * topR / 3, topR].forEach(function (tv, i) {
         var y = Y(tv, "right");
-        out += '<line x1="' + (vw - pr) + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr + 4) + '" y2="' + y.toFixed(1) + '" stroke="#EAECF0" stroke-width="1"/>';
-        out += '<text x="' + (vw - pr + 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="start" font-size="11" fill="#98A2B3">' + esc(rightLabels[i]) + "</text>";
+        out += '<line x1="' + (vw - pr) + '" y1="' + y.toFixed(1) + '" x2="' + (vw - pr + 4) + '" y2="' + y.toFixed(1) + '" stroke="' + CHART_GRID + '" stroke-width="1"/>';
+        out += '<text x="' + (vw - pr + 6) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="start" font-size="11" fill="' + CHART_AXIS + '">' + esc(rightLabels[i]) + "</text>";
       });
     }
     [0, 1 / 3, 2 / 3, 1].forEach(function (f) {
       var ts = new Date(from + f * (to - from)).toISOString();
       var anchor = f === 0 ? "start" : f === 1 ? "end" : "middle";
-      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (vh - 6) + '" text-anchor="' + anchor + '" font-size="11" fill="#98A2B3">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
+      out += '<text x="' + X(ts).toFixed(1) + '" y="' + (vh - 6) + '" text-anchor="' + anchor + '" font-size="11" fill="' + CHART_AXIS + '">' + esc(fmtAxisTime(detailRange(), ts)) + "</text>";
     });
     // Area fills first (all lines), then the lines themselves on top,
     // so overlapping fills never cover a line.
@@ -1372,7 +1348,7 @@
     }
     out += peakLabel(topLInfo, leftLines, leftFmt);
     if (hasRight) out += peakLabel(topRInfo, rightLines, rightFmt || fmtVal);
-    out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (vh - CHART_PB) + '" stroke="#98A2B3" stroke-width="1" style="display:none"/></svg>';
+    out += '<line class="chart-cross" x1="0" y1="' + CHART_PT + '" x2="0" y2="' + (vh - CHART_PB) + '" stroke="' + CHART_AXIS + '" stroke-width="1" style="display:none"/></svg>';
     return out;
   }
   // Lines with no data at all in this range are dropped (unsupported
@@ -1399,8 +1375,11 @@
     return '<div class="legend">' + lines.map(function (ln) {
       var off = hidden[ln.key] ? ' off' : '';
       var key = toggleable ? ' data-key="' + ln.key + '"' : '';
-      return '<span class="legend-item' + off + '"' + key + '><i style="background:' + ln.color + '"></i>' +
+      if (!toggleable) return '<span class="legend-item"><i style="background:' + ln.color + '"></i>' +
         '<span class="legend-label">' + esc(ln.label) + "</span></span>";
+      return '<button type="button" class="legend-item' + off + '"' + key +
+        ' aria-pressed="' + (hidden[ln.key] ? "false" : "true") + '"><i style="background:' + ln.color + '"></i>' +
+        '<span class="legend-label">' + esc(ln.label) + "</span></button>";
     }).join("") + "</div>";
   }
   // Apply the stored hidden state to a rendered card's DOM: dim the
@@ -1416,6 +1395,7 @@
       }).join("|");
       var off = !!(chartHidden[sig] && chartHidden[sig][key]);
       item.classList.toggle("off", off);
+      item.setAttribute("aria-pressed", off ? "false" : "true");
       if (svg) $all('[data-key="' + key + '"]', svg).forEach(function (el) {
         el.style.display = off ? "none" : "";
       });
@@ -1519,7 +1499,8 @@
     var bucketMs = (hist.bucket_sec || 120) * 1000;
     var byBucket = {};
     var order = [];
-    var palette = ["#B08A4E", "#5879A8", "#4D8C83", "#8A6FA8", "#B66B7B", "#738B58"];
+    var palette = [CHART_COLORS.disk, CHART_COLORS.cpu, CHART_COLORS.rx,
+      CHART_COLORS.mem, CHART_COLORS.tx, CHART_COLORS.ping];
     function put(ts, key, val) {
       if (val == null) return;
       var b = Math.floor(new Date(ts).getTime() / bucketMs);
@@ -1665,12 +1646,19 @@
     // new report batch arrives (then the signature changes and the
     // page rebuilds from real points).
   }
+  // Per-row element cache: the tick paints the same nodes every
+  // second, so querySelector runs once per row build, not per tick.
+  function cachedEl(card, sel) {
+    var c = card._els || (card._els = {});
+    if (!c[sel] || !c[sel].isConnected) c[sel] = card.querySelector(sel);
+    return c[sel];
+  }
   function setMetric(card, field, value, status) {
-    var v = card.querySelector('[data-field="' + field + '"]');
+    var v = cachedEl(card, '[data-field="' + field + '"]');
     if (v) {
       var inTable = v.closest && v.closest(".pctbar");
-      // Table labels: integer %, updated at most once a second
-      // (ss-style: digits change on refresh, never per frame).
+      // Table labels: one-decimal %, updated once a second by the
+      // display tick (digits never change per frame).
       {
         var txt = inTable
           ? (value == null ? (status === "Offline" ? t("pill_offline") : "—") : fmtPct(value))
@@ -1678,7 +1666,7 @@
         if (v.textContent !== txt) v.textContent = txt;
       }
     }
-    var bar = card.querySelector('[data-bar="' + field + '"]');
+    var bar = cachedEl(card, '[data-bar="' + field + '"]');
     if (bar) {
       var w = Math.round(value == null ? 0 : Math.max(0, Math.min(100, value))) + "%";
       if (bar.style.width !== w) bar.style.width = w;
@@ -1698,7 +1686,12 @@
   }
   function setFieldAll(rows, field, text) {
     rows.forEach(function (r) {
-      $all('[data-field="' + field + '"]', r).forEach(function (el) {
+      var c = r._fieldEls || (r._fieldEls = {});
+      var els = c[field];
+      if (!els || (els.length && !els[0].isConnected)) {
+        els = c[field] = $all('[data-field="' + field + '"]', r);
+      }
+      els.forEach(function (el) {
         if (el.textContent !== text) el.textContent = text;
       });
     });
@@ -1718,9 +1711,8 @@
       var b = card.querySelector(".hc-head .badge");
       if (b) b.outerHTML = statusBadge(ls);
     }
-    // Bars + pct labels paint every display frame (10 fps); the
-    // text fields below only change once a second -- at frame rate
-    // the digits would flicker unreadably.
+    // Everything here paints on the 1 s display tick; the bar's
+    // .6s ease transition glides between ticks.
     setFieldAll(rows, "net", netText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tnet", h.status === "Offline" ? "—" : netRateText(vals.net_rx_mbps, vals.net_tx_mbps));
     setFieldAll(rows, "tload", h.status === "Offline" || vals.load1 == null ? "—" : fmtNum(vals.load1));
@@ -1746,9 +1738,14 @@
     }
     setFieldAll(rows, "diskio", diskIoText(vals.disk_read_mbps, vals.disk_write_mbps));
   }
+  var rowCache = {};
   function gridCard(agentId) {
+    var el = rowCache[agentId];
+    if (el && el.isConnected) return el;
     var grid = $("#hosts-grid");
-    return grid ? grid.querySelector('[data-id="' + agentId + '"]') : null;
+    el = grid ? grid.querySelector('[data-id="' + agentId + '"]') : null;
+    if (el) rowCache[agentId] = el; else delete rowCache[agentId];
+    return el;
   }
   /* ---------- detail ---------- */
   // Full detail load (entering the page, and the 10 s poll): detail
@@ -1760,7 +1757,6 @@
     var range = detailRange();
     Promise.all([api("/api/hosts/" + encodeURIComponent(id)), api("/api/hosts")])
       .then(function (res) {
-        applyPollInterval(res[1].sample_interval_sec, loadDetail);
         var row = (res[1].hosts || []).filter(function (h) { return h.agent_id === id; })[0];
         detailData = res[0]; detailRow = row;
         var cached = detailHistCache[id + ":" + range];
@@ -1855,9 +1851,10 @@
       field(t("swap_total"), hi.swap_total_gb ? fmtNum(hi.swap_total_gb, " GB") : null) +
       field(t("disk_total"), diskTotal ? fmtNum(diskTotal, " GB") : null) +
       "</div></div>";
-    return '<section class="card"><div class="si-head" id="si-head"><h2>' + esc(t("server_info")) +
+    return '<section class="card"><div class="si-head"><button type="button" class="si-toggle" id="si-head" aria-expanded="' +
+      (serverInfoCollapsed ? "false" : "true") + '" aria-controls="si-body"><h2>' + esc(t("server_info")) +
       ' <span class="muted" style="font-weight:400;font-size:12px">' + esc(t("server_info_sub")) + "</span></h2>" +
-      '<span class="si-chevron">' + (serverInfoCollapsed ? "▸" : "▾") + "</span></div>" +
+      '<span class="si-chevron" aria-hidden="true">' + (serverInfoCollapsed ? "▸" : "▾") + "</span></button></div>" +
       '<div id="si-body" style="' + (serverInfoCollapsed ? "display:none" : "") + '">' + groups +
       '<div class="row" style="margin-top:12px">' +
       '<button class="btn btn-secondary btn-sm" id="btn-restart">' + esc(t("restart_agent")) + "</button>" +
@@ -1898,6 +1895,7 @@
       var body = $("#si-body"), ch = head.querySelector(".si-chevron");
       if (body) body.style.display = serverInfoCollapsed ? "none" : "";
       if (ch) ch.textContent = serverInfoCollapsed ? "▸" : "▾";
+      head.setAttribute("aria-expanded", serverInfoCollapsed ? "false" : "true");
     });
   }
   function renderDetail(d, row, hist) {
@@ -1959,13 +1957,6 @@
     $("#btn-reissue").addEventListener("click", function () { openReissueModal(d.agent_id); });
     $("#btn-delete-host").addEventListener("click", function () { openDeleteModal(d.agent_id, d.name); });
   }
-  function bindDetailActions(d) {
-    $("#btn-restart").addEventListener("click", function () { openConfirm(d); });
-    $("#btn-logs").addEventListener("click", function () { toast(t("coming_soon")); });
-    $("#btn-mute").addEventListener("click", function () { toast(t("mute_note")); });
-    $("#btn-reissue").addEventListener("click", function () { openReissueModal(d.agent_id); });
-    $("#btn-delete-host").addEventListener("click", function () { openDeleteModal(d.agent_id, d.name); });
-  }
   /* Reissue: new one-time token + install command, old tokens die at once. */
   function openReissueModal(agentId) {
     api("/api/hosts/" + encodeURIComponent(agentId) + "/reissue-install", { method: "POST", body: {} })
@@ -1978,10 +1969,8 @@
           '<div class="field"><label>' + esc(t("install_cmd")) + '</label><div class="cmd-box mono">' + esc(cmd) + "</div></div>" +
           '<div class="modal-actions"><button class="btn btn-secondary" id="ri-copy">' + esc(t("copy_cmd")) + '</button>' +
           '<button class="btn btn-primary" id="ri-close">' + esc(t("add_finish")) + "</button></div></div>";
-        document.body.appendChild(back);
-        function close() { back.remove(); }
+        var close = openModal(back, { focus: "#ri-close" });
         $("#ri-close", back).addEventListener("click", close);
-        back.addEventListener("click", function (e) { if (e.target === back) close(); });
         $("#ri-copy", back).addEventListener("click", function () {
           copyText(cmd).then(function () { toast(t("copied")); })
             .catch(function () { toast(t("copy_failed")); });
@@ -1996,10 +1985,8 @@
       "<p>" + esc(t("confirm_delete_body")) + "</p>" +
       '<div class="modal-actions"><button class="btn btn-secondary" id="del-cancel">' + esc(t("cancel")) + "</button>" +
       '<button class="btn btn-danger" id="del-ok">' + esc(t("delete_host")) + "</button></div></div>";
-    document.body.appendChild(back);
-    function close() { back.remove(); }
+    var close = openModal(back, { focus: "#del-cancel" });
     $("#del-cancel", back).addEventListener("click", close);
-    back.addEventListener("click", function (e) { if (e.target === back) close(); });
     $("#del-ok", back).addEventListener("click", function () {
       var btn = $("#del-ok", back); btn.disabled = true;
       api("/api/hosts/" + encodeURIComponent(agentId), { method: "DELETE" })
@@ -2014,10 +2001,8 @@
       "<p>" + esc(t("confirm_restart_body")) + "</p>" +
       '<div class="modal-actions"><button class="btn btn-secondary" id="cf-cancel">' + esc(t("cancel")) + "</button>" +
       '<button class="btn btn-primary" id="cf-ok">' + esc(t("confirm")) + "</button></div></div>";
-    document.body.appendChild(back);
-    function close() { back.remove(); }
+    var close = openModal(back, { focus: "#cf-cancel" });
     $("#cf-cancel", back).addEventListener("click", close);
-    back.addEventListener("click", function (e) { if (e.target === back) close(); });
     $("#cf-ok", back).addEventListener("click", function () { close(); toast(t("coming_soon")); });
   }
 
@@ -2030,18 +2015,17 @@
     back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("add_title")) + "</h2>" +
       '<div class="steps"><span data-step="1">' + esc(t("step1")) + '</span><span data-step="2">' + esc(t("step2")) + '</span><span data-step="3">' + esc(t("step3")) + "</span></div>" +
       '<div id="add-body"></div>' +
-      '<div class="err" id="add-err"></div>' +
+      '<div class="err" id="add-err" role="alert"></div>' +
       '<div class="modal-actions">' +
       '<button class="btn btn-tertiary" id="add-close">' + esc(t("cancel")) + "</button>" +
       '<button class="btn btn-secondary" id="add-prev" style="display:none">' + esc(t("add_prev")) + "</button>" +
       '<button class="btn btn-primary" id="add-next">' + esc(t("add_next")) + "</button>" +
       "</div></div>";
-    document.body.appendChild(back);
-    $("#add-close", back).addEventListener("click", function () { back.remove(); });
-    back.addEventListener("click", function (e) { if (e.target === back) back.remove(); });
+    renderAddStep(back);
+    var close = openModal(back, { focus: "#add-name" });
+    $("#add-close", back).addEventListener("click", close);
     $("#add-prev", back).addEventListener("click", function () { addState.step = 1; renderAddStep(back); });
     $("#add-next", back).addEventListener("click", function () { addNext(back); });
-    renderAddStep(back);
   }
   function renderAddStep(back) {
     $all(".steps span", back).forEach(function (s) {
@@ -2093,7 +2077,7 @@
     } else if (addState.step === 2) {
       addState.step = 3; renderAddStep(back);
     } else {
-      back.remove();
+      if (back._close) back._close(); else back.remove();
       // The modal is opened from Settings now: finish on the overview
       // so the new host is visible. (From anywhere else, just reload.)
       if (currentView === "settings") { go("#/overview"); } else { loadOverview(); }
@@ -2216,13 +2200,11 @@
     back.innerHTML = '<div class="modal" role="dialog"><h2>' + esc(t("rename_title")) + "</h2>" +
       '<div class="field"><label>' + esc(t("rename_name")) + '</label><input id="rn-name" maxlength="64" value="' + esc(name) + '"></div>' +
       '<div class="field"><label>' + esc(t("location_label")) + '</label><input id="rn-location" maxlength="64" value="' + esc(location || "") + '"></div>' +
-      '<div class="err" id="rn-err"></div>' +
+      '<div class="err" id="rn-err" role="alert"></div>' +
       '<div class="modal-actions"><button class="btn btn-secondary" id="rn-cancel">' + esc(t("cancel")) + '</button>' +
       '<button class="btn btn-primary" id="rn-ok">' + esc(t("save")) + "</button></div></div>";
-    document.body.appendChild(back);
-    function close() { back.remove(); }
+    var close = openModal(back, { focus: "#rn-name" });
     $("#rn-cancel", back).addEventListener("click", close);
-    back.addEventListener("click", function (e) { if (e.target === back) close(); });
     $("#rn-ok", back).addEventListener("click", function () {
       var btn = $("#rn-ok", back); btn.disabled = true;
       var v = $("#rn-name", back).value.trim();
@@ -2370,7 +2352,8 @@
     $("#brand").addEventListener("click", function () { go("#/overview"); });
     $("#nav-settings").addEventListener("click", function () { go("#/settings"); });
     document.addEventListener("visibilitychange", function () {
-      if (!document.hidden) route(); // hidden-tab timers may be throttled; refresh on return
+      if (document.hidden) { stopPoll(); stopDisplay(); }
+      else route(); // restart poll/display and refresh on return
     });
     if (token()) {
       api("/api/auth/me").then(function (me) {
@@ -2379,7 +2362,7 @@
     }
     // No route() here: applyI18n() above already rendered via
     // window.Argus.rerender(). Calling route() again would fetch the
-    // overview twice and eat two playback points on startup.
+    // overview twice on startup.
   }
   window.Argus = { rerender: function () { route(); } };
   document.addEventListener("DOMContentLoaded", init);

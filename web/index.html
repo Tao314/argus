@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Argus 百眼</title>
-<link rel="stylesheet" href="/style.css?v=20261225d">
+<link rel="stylesheet" href="/style.css?v=20261225e">
 </head>
 <body>
 <header class="topbar" id="topbar" style="display:none">
-  <div class="brand" id="brand" role="button" title="Argus 百眼">Argus 百眼</div>
+  <button type="button" class="brand" id="brand" title="Argus 百眼">Argus 百眼</button>
   <nav>
     <button class="btn btn-tertiary" id="nav-settings" data-i18n="nav_settings">设置</button>
   </nav>
@@ -39,7 +39,7 @@
             <label for="login-password" data-i18n="login_password">密码</label>
             <input id="login-password" type="password" required autocomplete="current-password">
           </div>
-          <div class="err" id="auth-err"></div>
+          <div class="err" id="auth-err" role="alert"></div>
           <button class="btn btn-primary" id="btn-login" type="submit" style="width:100%" data-i18n="login_submit">登录</button>
           <p class="muted" style="margin-top:12px"><a href="#" id="link-register" onclick="document.getElementById('tab-register').click();return false;" data-i18n="to_register">还没有账号？去注册</a></p>
         </form>
@@ -64,7 +64,7 @@
             <label for="reg-password" data-i18n="register_password">密码（至少 8 位）</label>
             <input id="reg-password" type="password" required minlength="8" autocomplete="new-password">
           </div>
-          <div class="err" id="auth-err-reg"></div>
+          <div class="err" id="auth-err-reg" role="alert"></div>
           <button class="btn btn-primary" id="btn-register" type="submit" style="width:100%" data-i18n="register_submit">注册并登录</button>
           <p class="muted" style="margin-top:12px"><a href="#" onclick="document.getElementById('tab-login').click();return false;" data-i18n="back_to_login">返回登录</a></p>
         </form>
@@ -74,25 +74,27 @@
 
   <!-- 总览 -->
   <section id="view-overview" style="display:none">
+    <h1 class="visually-hidden" data-i18n="overview_title">总览</h1>
+    <div class="visually-hidden" id="live-status" role="status" aria-live="polite"></div>
     <div class="stat-cards">
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-total">▤</i><span class="sc-text" data-i18n="total_hosts">总机器</span></span>
+        <span class="sc-label"><i class="sc-ico sc-total" aria-hidden="true">▤</i><span class="sc-text" data-i18n="total_hosts">总机器</span></span>
         <b class="sc-num" id="stat-total">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-ok">●</i><span class="sc-text" data-i18n="status_normal">正常</span></span>
+        <span class="sc-label"><i class="sc-ico sc-ok" aria-hidden="true">●</i><span class="sc-text" data-i18n="status_normal">正常</span></span>
         <b class="sc-num sc-ok" id="stat-normal">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-warn">⚠</i><span class="sc-text" data-i18n="status_warning">警告</span></span>
+        <span class="sc-label"><i class="sc-ico sc-warn" aria-hidden="true">⚠</i><span class="sc-text" data-i18n="status_warning">警告</span></span>
         <b class="sc-num sc-warn" id="stat-warning">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-crit">⚠</i><span class="sc-text" data-i18n="stat_abnormal">异常</span></span>
+        <span class="sc-label"><i class="sc-ico sc-crit" aria-hidden="true">⚠</i><span class="sc-text" data-i18n="stat_abnormal">异常</span></span>
         <b class="sc-num sc-crit" id="stat-abnormal">0</b>
       </div>
       <div class="stat-card">
-        <span class="sc-label"><i class="sc-ico sc-off">⊘</i><span class="sc-text" data-i18n="status_offline">离线</span></span>
+        <span class="sc-label"><i class="sc-ico sc-off" aria-hidden="true">⊘</i><span class="sc-text" data-i18n="status_offline">离线</span></span>
         <b class="sc-num sc-off" id="stat-offline">0</b>
       </div>
     </div>
@@ -270,7 +272,7 @@
           <label for="set-pw-confirm" data-i18n="confirm_password">确认新密码</label>
           <input id="set-pw-confirm" type="password" required minlength="8" autocomplete="new-password">
         </div>
-        <div class="err" id="pw-err"></div>
+        <div class="err" id="pw-err" role="alert"></div>
         <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
       </form>
     </div>
@@ -288,14 +290,14 @@
             <button class="btn btn-secondary" id="btn-send-change-code" type="button" data-i18n="send_code">发送验证码</button>
           </div>
         </div>
-        <div class="err" id="email-err"></div>
+        <div class="err" id="email-err" role="alert"></div>
         <button class="btn btn-primary" type="submit" data-i18n="save">保存</button>
       </form>
     </div>
   </section>
 </main>
 
-<script src="/i18n.js?v=20261225d"></script>
-<script src="/app.js?v=20261225d"></script>
+<script src="/i18n.js?v=20261225e"></script>
+<script src="/app.js?v=20261225e"></script>
 </body>
 </html>
