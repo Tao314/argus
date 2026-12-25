@@ -73,6 +73,28 @@ Python 兼容实现（回滚）：
 
 ## 部署
 
+新 VPS（Debian/Ubuntu，root）一条命令装好中心端：拉仓库、编译 Rust
+中心、装到 `/opt/argus`、生成 `/etc/argus/argus.env`、systemd 自启、
+监听 `127.0.0.1:7000` 并做健康自检。重跑同一条命令即升级，
+数据库与 env 保留。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tao314/argus/main/install-centre.sh | sh
+```
+
+有域名可带上（写入 `ARGUS_PUBLIC_URL`）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Tao314/argus/main/install-centre.sh | sh -s -- --domain argus.example.com
+```
+
+无域名先临时验证：加 `--bind 0.0.0.0` 后用 `http://服务器IP:7000`
+打开；验完重跑不带 `--bind` 改回只监听本机，再配域名反代
+（宝塔反向代理或 nginx，目标 `http://127.0.0.1:7000`，开 HTTPS；
+不要把 7000 直接暴露公网）。脚本结束会打印这几步。
+
+手动部署：
+
 ```bash
 git clone https://github.com/Tao314/argus.git
 cd argus
