@@ -27,7 +27,7 @@
    * (white on the bar gradient was 2.48-3.41:1). */
   --pill-on: linear-gradient(to bottom, #357A38 0, #2F6B33 100%); --pill-on-border: #2F6B33;
   --pill-off: linear-gradient(to bottom, #5F6B7A 0, #525D6B 100%); --pill-off-border: #525D6B;
-  --pct-label: #101828; --pct-label-bg: rgba(255,255,255,.72);
+  --pct-label: #101828;
   /* 状态色（低饱和偏灰调） */
   --ok: #557967; --ok-bg: #E8F0EB; --ok-border: #C8D9CD;
   --warn: #9A7135; --warn-bg: #F5EEDC; --warn-border: #E5D4AE;
@@ -385,7 +385,7 @@ button.legend-item { font: inherit; color: inherit; background: none; border: 0;
 .pctbar.warn > i { background: var(--bar-warn); }
 .pctbar.crit > i { background: var(--bar-crit); }
 .pctbar.off > i { background: var(--bar-off); transition: none; }
-.pctbar > span { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 0 4px; border-radius: 3px; background: var(--pct-label-bg); line-height: 15px; font-size: 12px; font-weight: 400; color: var(--pct-label); }
+.pctbar > span { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); line-height: 15px; font-size: 12px; font-weight: 400; color: var(--pct-label); text-shadow: 0 0 2px rgba(255,255,255,.95), 0 0 4px rgba(255,255,255,.9), 0 1px 2px rgba(255,255,255,.9); }
 @media (max-width: 899px) {
   .overview-table .col-desk { display: none; }
   .overview-table { font-size: 12px; }
