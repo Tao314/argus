@@ -89,14 +89,9 @@
   var STATUS_CLASS = { Normal: "normal", Warning: "warning", Critical: "critical", Offline: "offline" };
   var pollTimer = null;
   var displayTimer = null;
-  var reducedMotion = !!(window.matchMedia &&
-    window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-  if (window.matchMedia) {
-    var rmQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
-    if (rmQuery.addEventListener) rmQuery.addEventListener("change", function (e) {
-      reducedMotion = e.matches;
-    });
-  }
+  // Interpolation animation is a settled product behavior (Tristan):
+  // do NOT gate it on prefers-reduced-motion -- his phone has Reduce
+  // Motion on and the 2026-12-25 a11y pass froze the animation.
   var currentView = "login";
   var overviewSig = ""; // host set + statuses; rebuild cards only when it changes
   // Key ("hosts" / "deleted" / "public") whose data is currently
@@ -988,7 +983,6 @@
     "net_tx_mbps", "load1", "load5", "load15", "swap_pct",
     "disk_read_mbps", "disk_write_mbps"];
   function interpValues(h, nowMs) {
-    if (reducedMotion) return h; // whole real values, no glide
     var pts = (h.points || []).filter(function (p) { return p && p.ts; });
     if (pts.length < 2 || h.status === "Offline") return h;
     // Date.parse + batchSigma only change when a new batch lands
@@ -2354,6 +2348,11 @@
     document.addEventListener("visibilitychange", function () {
       if (document.hidden) { stopPoll(); stopDisplay(); }
       else route(); // restart poll/display and refresh on return
+    });
+    // bfcache restore / load-while-hidden: no visibilitychange may
+    // follow, leaving poll+display never started. pageshow re-routes.
+    window.addEventListener("pageshow", function (e) {
+      if (e.persisted) route();
     });
     if (token()) {
       api("/api/auth/me").then(function (me) {

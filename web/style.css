@@ -400,9 +400,3 @@ button.legend-item { font: inherit; color: inherit; background: none; border: 0;
   .td-name { max-width: 96px; }
   .pill { min-width: 38px; padding: 2px 6px; }
 }
-
-/* Reduced motion: no bar glide / expand rotation; app.js also
- * paints whole real values instead of interpolating. */
-@media (prefers-reduced-motion: reduce) {
-  .bar > i, .pctbar > i, .expand-btn { transition: none; }
-}
