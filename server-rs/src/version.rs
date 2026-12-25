@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-pub const DEFAULT_VERSION: &str = "0.1.2";
+pub const DEFAULT_VERSION: &str = "0.2.0";
 
 /// Repo-root VERSION file (read at startup, like APP_VERSION).
 pub fn app_version(root: &Path) -> String {

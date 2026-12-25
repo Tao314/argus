@@ -410,7 +410,7 @@
       var email = $("#reg-email").value.trim();
       if (!email) { showAuthError(t("login_email")); return; }
       showAuthError("");
-      api("/api/auth/send-code", { method: "POST", body: { email: email, purpose: "register" } })
+      api("/api/auth/send-code", { method: "POST", body: { email: email, purpose: "register", setup_token: $("#reg-setup").value.trim() } })
         .then(function () { toast(t("code_sent")); cooldown = 60; tickCodeBtn(); })
         .catch(function (e) { showAuthError(e.message); });
     });
@@ -420,6 +420,7 @@
       api("/api/auth/register", { method: "POST", body: {
         email: $("#reg-email").value.trim(),
         code: $("#reg-code").value.trim(),
+        setup_token: $("#reg-setup").value.trim(),
         password: $("#reg-password").value
       } }).then(function (data) {
         setToken(data.token); $("#me-email").textContent = data.user ? data.user.email : "";

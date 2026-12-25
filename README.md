@@ -32,11 +32,12 @@ web/        前端：总览 / 详情 / 检查 / 告警 / 设置
 scripts/    安装脚本（install-sh.sh）、nginx 样例、systemd 单元
 tests/      Python 端 pytest
 docs/       历史方案与 Rust 改版记录
-VERSION     中心版本源（当前 0.1.2）
+VERSION     中心版本源（当前 0.2.0）
 ```
 
 ## 状态
 
+v0.2.0：中心端 Rust 版 + sh 客户端定版（表格总览、发行版/位置列、统计四类）；一键部署优先下载预编译包（amd64/arm64），无预编译包时回退现场编译，升级保数据库与 env。
 v0.1.2：计数器重置速率尖峰修复（网络/磁盘 I/O 差分下溢）、中心端不合理速率拦截、图表轴标签紧凑化。
 v0.1.1：总览每秒一跳（1 秒插值）、详情页历史曲线 + Server Info、采样 10 秒/上报 2 分钟（仅管理员可改）、安装命令域名与 SHA 校验修复。
 v0.1.0：初始骨架，v1.0 开发中（约 20–30 个工作日，见 `docs/plan.md`）。
@@ -73,10 +74,12 @@ Python 兼容实现（回滚）：
 
 ## 部署
 
-新 VPS（Debian/Ubuntu，root）一条命令装好中心端：拉仓库、编译 Rust
-中心、装到 `/opt/argus`、生成 `/etc/argus/argus.env`、systemd 自启、
-监听 `127.0.0.1:7000` 并做健康自检。重跑同一条命令即升级，
-数据库与 env 保留。
+新 VPS（Debian/Ubuntu，root）一条命令装好中心端：优先从 GitHub
+Release 下载预编译包（amd64/arm64，含二进制与前端，SHA-256 校验），
+下不到再回退拉仓库现场编译；装到 `/opt/argus`、生成
+`/etc/argus/argus.env`、systemd 自启、监听 `127.0.0.1:7000` 并做
+健康自检。重跑同一条命令即升级，数据库与 env 保留。
+强制现场编译加 `--from-source`，指定版本加 `--version v0.2.0`。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Tao314/argus/main/install-centre.sh | sh

@@ -176,7 +176,7 @@ def test_overview_timestamps_carry_utc_offset():
 
 
 def test_version_and_health():
-    assert client.get("/api/version").json() == {"version": "0.1.2"}
+    assert client.get("/api/version").json() == {"version": "0.2.0"}
     assert client.get("/health").json() == {"ok": True}
 
 

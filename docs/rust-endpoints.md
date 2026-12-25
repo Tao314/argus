@@ -91,7 +91,7 @@ FastAPI 自动挂了 `GET /docs`（Swagger UI，CDN 加载）、`GET /redoc`、
 
 ### 1.2 `GET /api/version` — 无鉴权
 响应 200 `{"version": APP_VERSION}`。APP_VERSION 读仓库根 `VERSION` 文件
-（strip 后非空才用），读不到/为空回退写死 `"0.1.2"`；进程启动时读一次
+（strip 后非空才用），读不到/为空回退写死 `"0.2.0"`；进程启动时读一次
 （模块级常量），改 VERSION 需重启。Rust 版部署形态若无 VERSION 文件，
 须保证回退值与当前版一致或把版本号编译进二进制并同步发版流程。
 

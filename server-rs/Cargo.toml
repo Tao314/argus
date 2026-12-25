@@ -1,6 +1,6 @@
 [package]
 name = "argus-server"
-version = "0.1.2"
+version = "0.2.0"
 edition = "2021"
 description = "Argus centre server (Rust rewrite, drop-in compatible with the Python/FastAPI server)"
 

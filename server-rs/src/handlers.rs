@@ -510,6 +510,21 @@ pub async fn api_version(State(state): State<Arc<AppState>>) -> ApiResult {
 
 // ---------- auth endpoints ----------
 
+
+// 首注册抢注防护：安装脚本生成 ARGUS_SETUP_TOKEN 写入 env；
+// 设置后 send-code/register 必须带对 setup_token（反代后 peer 恒为
+// loopback，loopback 判断无效，故用令牌）。未设置（旧部署）行为不变；
+// 首个用户注册后注册本身关闭，令牌随之失效。
+fn check_setup_token(m: &Map<String, Value>) -> Result<(), ApiErr> {
+    let want = std::env::var("ARGUS_SETUP_TOKEN").unwrap_or_default();
+    let want = want.trim();
+    if want.is_empty() { return Ok(()); }
+    let got = m.get("setup_token").and_then(|v| v.as_str()).unwrap_or("");
+    let ok = got.len() == want.len()
+        && got.bytes().zip(want.bytes()).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0;
+    if ok { Ok(()) } else { Err(err(403, "需要安装令牌（安装脚本结束时打印的 setup token）")) }
+}
+
 pub async fn send_code(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -534,6 +549,7 @@ pub async fn send_code(
             }
             email
         } else if purpose == "register" {
+            check_setup_token(&m)?;
             if !registration_open(&conn, &tenant) {
                 return Err(err(403, "注册已关闭"));
             }
@@ -578,6 +594,7 @@ pub async fn register(
     let email_raw = req_str(&m, "email", 0, usize::MAX)?;
     let code = req_str(&m, "code", 6, 6)?;
     let password = req_str(&m, "password", 8, 128)?;
+    check_setup_token(&m)?;
     let email = {
         let conn = state.db.lock().unwrap();
         if !registration_open(&conn, &tenant) {
